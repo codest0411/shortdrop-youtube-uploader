@@ -574,7 +574,7 @@ async function loadStatus() {
     // AI engine status
     const aiStatus = el('aiEngineStatus');
     if (data.geminiConfigured) {
-      aiStatus.innerHTML = `Engine: <strong style="color:#4ade80">Gemini 2.5 Flash Vision AI</strong> <button type="button" class="inline-link" id="enableGeminiLink">Configure</button>`;
+      aiStatus.innerHTML = `Engine: <strong style="color:#4ade80">Gemini 3.5 Flash-Lite Vision AI</strong> <button type="button" class="inline-link" id="enableGeminiLink">Configure</button>`;
       el('geminiStatusBadge').textContent = 'Gemini Active';
       el('geminiStatusBadge').classList.add('ok');
     } else {
