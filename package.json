@@ -1,0 +1,16 @@
+{
+  "name": "shortdrop-youtube-uploader",
+  "version": "1.0.0",
+  "description": "Upload YouTube Shorts, auto-generate viral titles, descriptions, and hashtags, and publish in one click.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "googleapis": "^191.0.0",
+    "multer": "^1.4.5-lts.1"
+  }
+}

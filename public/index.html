@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ShortDrop — AI YouTube Shorts Uploader</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Navigation -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none">
+            <path d="M13 2L4.5 13H11l-1 9 9.5-11H13l0-9z" fill="currentColor" />
+          </svg>
+        </div>
+        <div>
+          <span class="brand-name">ShortDrop</span>
+          <span class="brand-tag">Shorts Studio</span>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" aria-label="Primary navigation">
+        <button class="nav-tab active" data-tab="studio">Studio</button>
+        <button class="nav-tab" data-tab="history">
+          Published <span class="badge-count" id="historyCount">0</span>
+        </button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button class="channel-pill" id="channelBtn" title="Channel connection & API settings">
+          <span class="status-dot" id="statusDot"></span>
+          <span id="channelLabel">Connect YouTube</span>
+        </button>
+        <button class="icon-btn" id="settingsBtn" aria-label="Open Settings" title="Settings & API Keys">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Studio View -->
+    <main class="view active" id="view-studio">
+      <div class="studio-grid">
+        <!-- Left Column: Upload & Phone Preview -->
+        <section class="panel preview-panel">
+          <div class="panel-head">
+            <h2>1. Upload Your Short</h2>
+            <button class="text-btn hidden" id="replaceVideoBtn">Replace video</button>
+          </div>
+
+          <input type="file" id="videoInput" accept="video/mp4,video/quicktime,video/webm,video/*" hidden />
+
+          <!-- Dropzone -->
+          <div class="dropzone" id="dropzone" role="button" tabindex="0" aria-label="Upload a short video">
+            <div class="dropzone-icon">
+              <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="17 8 12 3 7 8"></polyline>
+                <line x1="12" y1="3" x2="12" y2="15"></line>
+              </svg>
+            </div>
+            <h3>Drop your Short here</h3>
+            <p>or <span class="link-accent">browse files</span> from your computer</p>
+            <div class="dropzone-specs">
+              <span>MP4 / MOV / WebM</span>
+              <span>9:16 Vertical</span>
+              <span>Max 256 MB</span>
+            </div>
+          </div>
+
+          <!-- Phone Frame Preview -->
+          <div class="preview-wrapper hidden" id="previewWrapper">
+            <div class="phone-frame">
+              <video id="videoPreview" playsinline loop controls></video>
+              <div class="shorts-overlay">
+                <div class="shorts-top-badge">
+                  <span class="shorts-badge-dot"></span> Shorts Preview
+                </div>
+                <div class="shorts-rail" aria-hidden="true">
+                  <div class="rail-item">
+                    <div class="rail-circle">👍</div>
+                    <span>14K</span>
+                  </div>
+                  <div class="rail-item">
+                    <div class="rail-circle">💬</div>
+                    <span>482</span>
+                  </div>
+                  <div class="rail-item">
+                    <div class="rail-circle">↗</div>
+                    <span>Share</span>
+                  </div>
+                </div>
+                <div class="shorts-bottom-meta">
+                  <div class="preview-channel-row">
+                    <div class="preview-avatar" id="previewAvatar">Y</div>
+                    <span id="previewHandle">@yourchannel</span>
+                  </div>
+                  <p class="preview-title" id="previewTitle">Your viral Short title appears here…</p>
+                  <p class="preview-tags" id="previewTags">#Shorts #Viral</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="video-meta-strip" id="videoMetaStrip">
+              <span class="meta-chip" id="metaName">video.mp4</span>
+              <span class="meta-chip" id="metaResolution">—</span>
+              <span class="meta-chip" id="metaDuration">—</span>
+              <span class="meta-chip" id="metaSize">—</span>
+            </div>
+            <div class="warning-banner hidden" id="videoWarning"></div>
+          </div>
+
+          <!-- Context Controls -->
+          <div class="context-card">
+            <div class="context-grid">
+              <label class="field">
+                <span>Niche / Category</span>
+                <select id="nicheSelect"></select>
+              </label>
+
+              <label class="field">
+                <span>Topic / Hook Hint <em class="optional">(optional)</em></span>
+                <input type="text" id="topicInput" placeholder="e.g. 30s morning protein hack" />
+              </label>
+            </div>
+
+            <div class="field">
+              <span>Tone</span>
+              <div class="tone-pills" id="tonePills">
+                <button type="button" class="pill active" data-tone="hype">Hype</button>
+                <button type="button" class="pill" data-tone="informative">Informative</button>
+                <button type="button" class="pill" data-tone="funny">Funny</button>
+                <button type="button" class="pill" data-tone="storytelling">Storytelling</button>
+                <button type="button" class="pill" data-tone="minimal">Minimal</button>
+              </div>
+            </div>
+
+            <label class="field">
+              <span>Extra Context <em class="optional">(optional)</em></span>
+              <input type="text" id="notesInput" placeholder="Key moment, brand name, or target audience…" />
+            </label>
+
+            <label class="switch-row">
+              <input type="checkbox" id="autoGenToggle" checked />
+              <span class="switch-slider"></span>
+              <span>Auto-generate title, description &amp; hashtags on upload</span>
+            </label>
+          </div>
+        </section>
+
+        <!-- Right Column: Metadata Composer & One-Click Publish -->
+        <section class="panel composer-panel">
+          <div class="panel-head">
+            <div>
+              <h2>2. Viral Metadata &amp; Publish</h2>
+              <p class="panel-subtitle" id="aiEngineStatus">
+                Engine: Built-in Smart Generator
+                <button type="button" class="inline-link" id="enableGeminiLink">Enable Gemini Vision AI</button>
+              </p>
+            </div>
+            <button type="button" class="btn btn-secondary" id="generateBtn">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"></path>
+              </svg>
+              <span>Auto-Generate</span>
+            </button>
+          </div>
+
+          <!-- Title Suggestions -->
+          <div class="suggestions-wrap hidden" id="suggestionsWrap">
+            <span class="mini-label">Pick a viral title option:</span>
+            <div class="suggestion-list" id="suggestionList"></div>
+          </div>
+
+          <!-- Title -->
+          <div class="field">
+            <div class="field-header">
+              <label for="titleInput">Title</label>
+              <div class="field-tools">
+                <button type="button" class="mini-copy" data-copy="title">Copy</button>
+                <span class="counter" id="titleCounter">0 / 100</span>
+              </div>
+            </div>
+            <input
+              type="text"
+              id="titleInput"
+              maxlength="100"
+              placeholder="Write a scroll-stopping title or click Auto-Generate…"
+            />
+          </div>
+
+          <!-- Description -->
+          <div class="field">
+            <div class="field-header">
+              <label for="descInput">Description</label>
+              <div class="field-tools">
+                <button type="button" class="mini-copy" data-copy="description">Copy</button>
+                <span class="counter" id="descCounter">0 / 5000</span>
+              </div>
+            </div>
+            <textarea
+              id="descInput"
+              rows="5"
+              maxlength="5000"
+              placeholder="Hook + story + call-to-action. Chosen hashtags are added automatically when publishing."
+            ></textarea>
+          </div>
+
+          <!-- Viral Hashtags -->
+          <div class="field">
+            <div class="field-header">
+              <label for="hashtagInput">Viral Hashtags</label>
+              <div class="field-tools">
+                <button type="button" class="mini-copy" data-copy="hashtags">Copy all</button>
+                <span class="counter" id="hashtagCount">0 tags</span>
+              </div>
+            </div>
+            <div class="hashtag-box" id="hashtagBox">
+              <div class="hashtag-list" id="hashtagList"></div>
+              <input
+                type="text"
+                id="hashtagInput"
+                placeholder="Type a hashtag and press Enter…"
+                aria-label="Add custom hashtag"
+              />
+            </div>
+          </div>
+
+          <!-- Publish Options -->
+          <div class="publish-options">
+            <label class="field">
+              <span>Visibility</span>
+              <select id="privacySelect">
+                <option value="public" selected>Public (Recommended)</option>
+                <option value="unlisted">Unlisted</option>
+                <option value="private">Private</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>YouTube Category</span>
+              <select id="categorySelect">
+                <option value="24">Entertainment</option>
+                <option value="22">People &amp; Blogs</option>
+                <option value="28">Science &amp; Technology</option>
+                <option value="20">Gaming</option>
+                <option value="23">Comedy</option>
+                <option value="17">Sports &amp; Fitness</option>
+                <option value="26">Howto &amp; Style</option>
+                <option value="27">Education</option>
+                <option value="19">Travel &amp; Events</option>
+                <option value="10">Music</option>
+              </select>
+            </label>
+
+            <label class="switch-row compact-switch">
+              <input type="checkbox" id="kidsToggle" />
+              <span class="switch-slider"></span>
+              <span>Made for Kids</span>
+            </label>
+          </div>
+
+          <!-- Upload Progress -->
+          <div class="progress-wrap hidden" id="progressWrap">
+            <div class="progress-info">
+              <span id="progressLabel">Uploading Short…</span>
+              <span id="progressPct">0%</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-bar" id="progressBar"></div>
+            </div>
+          </div>
+
+          <!-- Publish Actions -->
+          <div class="publish-cta">
+            <button type="button" class="btn btn-primary btn-publish" id="publishBtn">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M22 2L11 13"></path>
+                <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+              </svg>
+              <span id="publishBtnText">Publish Short to YouTube</span>
+            </button>
+            <button type="button" class="btn btn-ghost hidden" id="simulateBtn">
+              Run Test Publish (Local Simulation)
+            </button>
+          </div>
+
+          <p class="publish-note" id="publishNote">
+            Tip: Connect your YouTube channel once in Settings, then every Short uploads straight from here in one click.
+          </p>
+
+          <!-- Publish Result -->
+          <div class="result-card hidden" id="resultCard"></div>
+        </section>
+      </div>
+    </main>
+
+    <!-- Published History View -->
+    <main class="view" id="view-history">
+      <section class="panel history-panel">
+        <div class="panel-head">
+          <div>
+            <h2>Published Shorts</h2>
+            <p class="panel-subtitle">Track live YouTube uploads and local test runs.</p>
+          </div>
+          <button type="button" class="btn btn-secondary" id="backToStudioBtn">+ Upload New Short</button>
+        </div>
+        <div id="historyList" class="history-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop hidden" id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="settingsTitle">Channel &amp; AI Settings</h2>
+          <p class="panel-subtitle" id="settingsStorageHint">Stored securely in local config or encrypted browser session</p>
+        </div>
+        <button class="icon-btn" id="closeSettingsBtn" aria-label="Close settings">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <!-- YouTube OAuth Section -->
+        <section class="settings-section">
+          <div class="section-title-row">
+            <h3>1. YouTube Channel Connection</h3>
+            <span class="status-badge" id="ytStatusBadge">Not Connected</span>
+          </div>
+
+          <div class="connected-card hidden" id="connectedCard">
+            <div class="connected-info">
+              <img id="connectedAvatar" src="" alt="" />
+              <div>
+                <strong id="connectedTitle">Channel</strong>
+                <span id="connectedSub">0 subscribers</span>
+              </div>
+            </div>
+            <button type="button" class="btn btn-ghost danger" id="disconnectBtn">Disconnect</button>
+          </div>
+
+          <div id="oauthConfigArea">
+            <details class="setup-guide">
+              <summary>How to get your free Google OAuth credentials (2 min setup)</summary>
+              <ol>
+                <li>Go to <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank" rel="noreferrer">Google Cloud Console</a>, create a project, and enable <strong>YouTube Data API v3</strong>.</li>
+                <li>Configure the <strong>OAuth consent screen</strong> (External → add your Gmail as a Test User).</li>
+                <li>Go to <strong>Credentials → Create Credentials → OAuth client ID</strong> → choose <strong>Web application</strong>.</li>
+                <li>Add the exact Authorized Redirect URI below:</li>
+              </ol>
+              <div class="copy-uri-row">
+                <code id="redirectUriText">http://localhost:3000/api/auth/google/callback</code>
+                <button type="button" class="mini-copy" id="copyRedirectBtn">Copy</button>
+              </div>
+            </details>
+
+            <div class="settings-fields">
+              <label class="field">
+                <span>Google Client ID</span>
+                <input type="text" id="googleClientIdInput" placeholder="xxxxxxxx.apps.googleusercontent.com" />
+              </label>
+              <label class="field">
+                <span>Google Client Secret</span>
+                <input type="password" id="googleClientSecretInput" placeholder="GOCSPX-••••••••" />
+              </label>
+            </div>
+          </div>
+        </section>
+
+        <!-- Gemini AI Section -->
+        <section class="settings-section">
+          <div class="section-title-row">
+            <h3>2. Gemini Vision AI <em class="optional">(optional)</em></h3>
+            <span class="status-badge" id="geminiStatusBadge">Built-in Engine</span>
+          </div>
+          <p class="helper-text">
+            Add a free <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">Gemini API key</a> so ShortDrop can analyze actual frames from your video and write tailored viral titles, descriptions, and hashtags. Without a key, the built-in smart generator runs automatically.
+          </p>
+          <label class="field">
+            <span>Gemini API Key</span>
+            <input type="password" id="geminiKeyInput" placeholder="AIzaSy••••••••" />
+          </label>
+        </section>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" id="saveSettingsBtn">Save Settings</button>
+        <button type="button" class="btn btn-primary" id="connectYtBtn">Connect YouTube Channel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-container" id="toastContainer" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

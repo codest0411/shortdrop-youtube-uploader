@@ -1,0 +1,677 @@
+require('dotenv').config();
+const express = require('express');
+const multer = require('multer');
+const fs = require('fs');
+const path = require('path');
+const { google } = require('googleapis');
+const {
+  getConfig,
+  saveConfigPatch,
+  getHistory,
+  addHistoryItem,
+  deleteHistoryItem
+} = require('./lib/store');
+const {
+  SESSION_COOKIE,
+  KEYS_COOKIE,
+  encryptJson,
+  decryptJson,
+  parseCookies,
+  setCookie,
+  clearCookie,
+  isSecureRequest,
+  getRequestOrigin
+} = require('./lib/session');
+const {
+  NICHE_DATA,
+  generateSmartLocal,
+  generateWithGemini,
+  normalizeHashtag,
+  clampText
+} = require('./lib/generator');
+
+const IS_VERCEL = Boolean(process.env.VERCEL);
+const app = express();
+const PORT = Number(process.env.PORT) || 3000;
+const UPLOAD_DIR = IS_VERCEL ? '/tmp/shortdrop-uploads' : path.join(__dirname, 'uploads');
+
+function ensureUploadDir() {
+  if (!fs.existsSync(UPLOAD_DIR)) {
+    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+  }
+}
+
+if (!IS_VERCEL) {
+  ensureUploadDir();
+}
+
+const storage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    try {
+      ensureUploadDir();
+      cb(null, UPLOAD_DIR);
+    } catch (err) {
+      cb(err);
+    }
+  },
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '.mp4') || '.mp4';
+    cb(null, `short_${Date.now()}_${Math.random().toString(36).slice(2, 8)}${ext}`);
+  }
+});
+
+const upload = multer({
+  storage,
+  limits: { fileSize: 256 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (file.mimetype && file.mimetype.startsWith('video/')) {
+      return cb(null, true);
+    }
+    cb(new Error('Please upload a valid video file (MP4, MOV, or WebM).'));
+  }
+});
+
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '4mb' }));
+app.use(express.static(path.join(__dirname, 'public')));
+
+// ---------- Runtime Config & Session Helpers ----------
+
+function getRequestConfig(req) {
+  const cookies = parseCookies(req);
+  const cookieKeys = decryptJson(cookies[KEYS_COOKIE]) || {};
+  const session = decryptJson(cookies[SESSION_COOKIE]) || {};
+  const origin = getRequestOrigin(req);
+
+  if (IS_VERCEL) {
+    const redirectUri =
+      cookieKeys.googleRedirectUri ||
+      process.env.GOOGLE_REDIRECT_URI ||
+      `${origin}/api/auth/google/callback`;
+
+    return {
+      geminiApiKey: cookieKeys.geminiApiKey || process.env.GEMINI_API_KEY || '',
+      googleClientId: cookieKeys.googleClientId || process.env.GOOGLE_CLIENT_ID || '',
+      googleClientSecret: cookieKeys.googleClientSecret || process.env.GOOGLE_CLIENT_SECRET || '',
+      googleRedirectUri: redirectUri,
+      tokens: session.tokens || null,
+      channel: session.channel || null
+    };
+  }
+
+  const local = getConfig();
+  return {
+    geminiApiKey: local.geminiApiKey || cookieKeys.geminiApiKey || '',
+    googleClientId: local.googleClientId || cookieKeys.googleClientId || '',
+    googleClientSecret: local.googleClientSecret || cookieKeys.googleClientSecret || '',
+    googleRedirectUri:
+      local.googleRedirectUri ||
+      `${origin}/api/auth/google/callback`,
+    tokens: local.tokens || session.tokens || null,
+    channel: local.channel || session.channel || null
+  };
+}
+
+function persistSession(req, res, { tokens, channel }) {
+  const minimalTokens = tokens
+    ? {
+        access_token: tokens.access_token,
+        refresh_token: tokens.refresh_token,
+        expiry_date: tokens.expiry_date,
+        token_type: tokens.token_type || 'Bearer',
+        scope: tokens.scope
+      }
+    : null;
+
+  const minimalChannel = channel
+    ? {
+        id: channel.id,
+        title: channel.title,
+        handle: channel.handle || '',
+        avatar: channel.avatar || '',
+        subscriberCount: channel.subscriberCount || '0'
+      }
+    : null;
+
+  if (IS_VERCEL) {
+    if (!minimalTokens) {
+      clearCookie(res, SESSION_COOKIE, { secure: isSecureRequest(req) });
+    } else {
+      const encoded = encryptJson({ tokens: minimalTokens, channel: minimalChannel });
+      setCookie(res, SESSION_COOKIE, encoded, { secure: isSecureRequest(req) });
+    }
+    return;
+  }
+
+  saveConfigPatch({ tokens: minimalTokens, channel: minimalChannel });
+}
+
+function createOAuthClient(config) {
+  return new google.auth.OAuth2(
+    config.googleClientId,
+    config.googleClientSecret,
+    config.googleRedirectUri
+  );
+}
+
+function maskSecret(val) {
+  if (!val) return '';
+  if (val.length <= 8) return '••••••••';
+  return `${val.slice(0, 4)}••••${val.slice(-4)}`;
+}
+
+function prepareMetadata({ title, description, hashtags, tags }) {
+  const rawTitle = String(title || '').trim();
+  const rawDescription = String(description || '').trim();
+
+  let parsedHashtags = Array.isArray(hashtags) ? hashtags : [];
+  if (!Array.isArray(hashtags)) {
+    try {
+      parsedHashtags = hashtags ? JSON.parse(hashtags) : [];
+    } catch {
+      parsedHashtags = String(hashtags || '').split(/[\s,]+/).filter(Boolean);
+    }
+  }
+  const cleanHashtags = [...new Set(parsedHashtags.map(normalizeHashtag).filter(Boolean))];
+  if (!cleanHashtags.some((h) => h.toLowerCase() === '#shorts')) {
+    cleanHashtags.unshift('#Shorts');
+  }
+
+  const finalTitle = clampText(rawTitle, 100);
+  const missingHashtags = cleanHashtags.filter(
+    (h) => !rawDescription.toLowerCase().includes(h.toLowerCase())
+  );
+  const finalDescription = clampText(
+    missingHashtags.length
+      ? `${rawDescription}\n\n${missingHashtags.join(' ')}`
+      : rawDescription,
+    5000
+  );
+
+  let parsedTags = Array.isArray(tags) ? tags : [];
+  if (!Array.isArray(tags)) {
+    try {
+      parsedTags = tags ? JSON.parse(tags) : [];
+    } catch {
+      parsedTags = [];
+    }
+  }
+  const finalTags = parsedTags.length
+    ? parsedTags.slice(0, 15)
+    : cleanHashtags.map((h) => h.replace(/^#/, '')).slice(0, 15);
+
+  return { finalTitle, finalDescription, cleanHashtags, finalTags };
+}
+
+function statusPayload(cfg) {
+  return {
+    serverless: IS_VERCEL,
+    storageMode: IS_VERCEL ? 'browser' : 'server',
+    directUpload: true,
+    geminiConfigured: Boolean(cfg.geminiApiKey),
+    geminiKeyHint: maskSecret(cfg.geminiApiKey),
+    oauthConfigured: Boolean(cfg.googleClientId && cfg.googleClientSecret),
+    googleClientIdHint: maskSecret(cfg.googleClientId),
+    googleRedirectUri: cfg.googleRedirectUri,
+    youtubeConnected: Boolean(cfg.tokens && (cfg.tokens.refresh_token || cfg.tokens.access_token)),
+    channel: cfg.channel || null,
+    niches: Object.entries(NICHE_DATA).map(([key, v]) => ({
+      id: key,
+      label: v.label,
+      categoryId: v.categoryId
+    }))
+  };
+}
+
+// ---------- API Routes ----------
+
+app.get('/api/status', (req, res) => {
+  const cfg = getRequestConfig(req);
+  res.json(statusPayload(cfg));
+});
+
+app.post('/api/settings', (req, res) => {
+  const { geminiApiKey, googleClientId, googleClientSecret, googleRedirectUri } = req.body || {};
+  const patch = {};
+
+  if (typeof geminiApiKey === 'string') patch.geminiApiKey = geminiApiKey.trim();
+  if (typeof googleClientId === 'string') patch.googleClientId = googleClientId.trim();
+  if (typeof googleClientSecret === 'string') patch.googleClientSecret = googleClientSecret.trim();
+  if (typeof googleRedirectUri === 'string' && googleRedirectUri.trim()) {
+    patch.googleRedirectUri = googleRedirectUri.trim();
+  }
+
+  if (IS_VERCEL) {
+    const cookies = parseCookies(req);
+    const existingKeys = decryptJson(cookies[KEYS_COOKIE]) || {};
+    const updatedKeys = { ...existingKeys, ...patch };
+    setCookie(res, KEYS_COOKIE, encryptJson(updatedKeys), { secure: isSecureRequest(req) });
+
+    if (patch.googleClientId === '' || patch.googleClientSecret === '') {
+      clearCookie(res, SESSION_COOKIE, { secure: isSecureRequest(req) });
+    }
+
+    const origin = getRequestOrigin(req);
+    const mergedCfg = {
+      geminiApiKey: updatedKeys.geminiApiKey || process.env.GEMINI_API_KEY || '',
+      googleClientId: updatedKeys.googleClientId || process.env.GOOGLE_CLIENT_ID || '',
+      googleClientSecret: updatedKeys.googleClientSecret || process.env.GOOGLE_CLIENT_SECRET || '',
+      googleRedirectUri: updatedKeys.googleRedirectUri || process.env.GOOGLE_REDIRECT_URI || `${origin}/api/auth/google/callback`,
+      tokens: (decryptJson(cookies[SESSION_COOKIE]) || {}).tokens || null,
+      channel: (decryptJson(cookies[SESSION_COOKIE]) || {}).channel || null
+    };
+    return res.json({ ok: true, ...statusPayload(mergedCfg) });
+  }
+
+  if (patch.googleClientId === '' || patch.googleClientSecret === '') {
+    patch.tokens = null;
+    patch.channel = null;
+  }
+  const updated = saveConfigPatch(patch);
+  res.json({ ok: true, ...statusPayload(updated) });
+});
+
+app.get('/api/auth/google', (req, res) => {
+  const cfg = getRequestConfig(req);
+  if (!cfg.googleClientId || !cfg.googleClientSecret) {
+    return res.status(400).json({
+      error: 'Google OAuth Client ID and Client Secret are not configured yet. Open Settings to add them.'
+    });
+  }
+
+  const oauth2Client = createOAuthClient(cfg);
+  const authUrl = oauth2Client.generateAuthUrl({
+    access_type: 'offline',
+    prompt: 'consent',
+    scope: [
+      'https://www.googleapis.com/auth/youtube.upload',
+      'https://www.googleapis.com/auth/youtube.readonly'
+    ]
+  });
+  res.redirect(authUrl);
+});
+
+app.get('/api/auth/google/callback', async (req, res) => {
+  const { code, error } = req.query;
+  if (error) {
+    return res.redirect(`/?auth_error=${encodeURIComponent(String(error))}`);
+  }
+  if (!code) {
+    return res.redirect('/?auth_error=missing_code');
+  }
+
+  try {
+    const cfg = getRequestConfig(req);
+    const oauth2Client = createOAuthClient(cfg);
+    const { tokens } = await oauth2Client.getToken(String(code));
+    oauth2Client.setCredentials(tokens);
+
+    let channel = null;
+    try {
+      const youtube = google.youtube({ version: 'v3', auth: oauth2Client });
+      const chResp = await youtube.channels.list({
+        part: ['snippet', 'statistics'],
+        mine: true
+      });
+      const item = chResp.data.items?.[0];
+      if (item) {
+        channel = {
+          id: item.id,
+          title: item.snippet?.title || 'YouTube Channel',
+          handle: item.snippet?.customUrl || '',
+          avatar: item.snippet?.thumbnails?.default?.url || '',
+          subscriberCount: item.statistics?.subscriberCount || '0'
+        };
+      }
+    } catch (chErr) {
+      console.warn('Could not fetch channel metadata:', chErr.message);
+    }
+
+    persistSession(req, res, { tokens, channel });
+    res.redirect('/?connected=true');
+  } catch (err) {
+    console.error('OAuth callback error:', err);
+    res.redirect(`/?auth_error=${encodeURIComponent(err.message || 'oauth_failed')}`);
+  }
+});
+
+app.post('/api/auth/disconnect', (req, res) => {
+  persistSession(req, res, { tokens: null, channel: null });
+  res.json({ ok: true });
+});
+
+app.post('/api/generate-metadata', async (req, res) => {
+  const cfg = getRequestConfig(req);
+  const payload = req.body || {};
+
+  if (cfg.geminiApiKey) {
+    try {
+      const result = await generateWithGemini({
+        apiKey: cfg.geminiApiKey,
+        filename: payload.filename,
+        topic: payload.topic,
+        niche: payload.niche,
+        tone: payload.tone,
+        notes: payload.notes,
+        duration: payload.duration,
+        width: payload.width,
+        height: payload.height,
+        frames: payload.frames
+      });
+      return res.json(result);
+    } catch (err) {
+      console.warn('Gemini generation failed, falling back to smart local generator:', err.message);
+      const fallback = generateSmartLocal(payload);
+      return res.json({
+        ...fallback,
+        warning: `Gemini AI unavailable (${err.message}). Used built-in generator instead.`
+      });
+    }
+  }
+
+  const localResult = generateSmartLocal(payload);
+  res.json(localResult);
+});
+
+/**
+ * Initiates a YouTube Data API v3 Resumable Upload session so the browser
+ * uploads the video directly to YouTube (bypassing Vercel's 4.5 MB limit!).
+ */
+app.post('/api/publish/init', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const privacyStatus = ['public', 'unlisted', 'private'].includes(body.privacyStatus)
+      ? body.privacyStatus
+      : 'public';
+    const categoryId = String(body.categoryId || '24');
+    const madeForKids = Boolean(body.madeForKids);
+    const contentType = String(body.contentType || 'video/mp4');
+    const fileSize = Number(body.fileSize || 0);
+
+    const { finalTitle, finalDescription, cleanHashtags, finalTags } = prepareMetadata(body);
+    if (!finalTitle) {
+      return res.status(400).json({ error: 'Video title is required.' });
+    }
+
+    if (body.simulate) {
+      const fakeId = `SIM_${Date.now().toString(36).toUpperCase()}`;
+      const record = {
+        id: `sh_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        createdAt: new Date().toISOString(),
+        videoId: fakeId,
+        url: '',
+        title: finalTitle,
+        description: finalDescription,
+        hashtags: cleanHashtags,
+        privacyStatus,
+        filename: body.filename || 'short.mp4',
+        fileSize,
+        simulated: true,
+        channelTitle: 'Test Mode (Not Uploaded)'
+      };
+      if (!IS_VERCEL) addHistoryItem(record);
+      return res.json({
+        ok: true,
+        simulated: true,
+        video: record,
+        message: 'Test publish completed locally! Connect your YouTube channel in Settings to publish live.'
+      });
+    }
+
+    const cfg = getRequestConfig(req);
+    if (!cfg.googleClientId || !cfg.googleClientSecret) {
+      return res.status(400).json({
+        error: 'YouTube API credentials are not configured. Open Settings to add your Google OAuth credentials.',
+        code: 'OAUTH_NOT_CONFIGURED'
+      });
+    }
+    if (!cfg.tokens || (!cfg.tokens.refresh_token && !cfg.tokens.access_token)) {
+      return res.status(401).json({
+        error: 'Your YouTube channel is not connected yet. Click "Connect YouTube" first.',
+        code: 'NOT_CONNECTED'
+      });
+    }
+
+    const oauth2Client = createOAuthClient(cfg);
+    oauth2Client.setCredentials(cfg.tokens);
+
+    const tokenRes = await oauth2Client.getAccessToken();
+    const accessToken = tokenRes?.token || oauth2Client.credentials?.access_token;
+    if (!accessToken) {
+      return res.status(401).json({
+        error: 'Could not refresh YouTube access token. Please reconnect your channel.',
+        code: 'NOT_CONNECTED'
+      });
+    }
+
+    // Persist refreshed token if changed
+    if (oauth2Client.credentials?.access_token && oauth2Client.credentials.access_token !== cfg.tokens.access_token) {
+      persistSession(req, res, {
+        tokens: { ...cfg.tokens, ...oauth2Client.credentials },
+        channel: cfg.channel
+      });
+    }
+
+    const origin = req.headers.origin || getRequestOrigin(req);
+    const initHeaders = {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json; charset=UTF-8',
+      'X-Upload-Content-Type': contentType,
+      Origin: origin
+    };
+    if (fileSize > 0) {
+      initHeaders['X-Upload-Content-Length'] = String(fileSize);
+    }
+
+    const initResp = await fetch(
+      'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status&notifySubscribers=true',
+      {
+        method: 'POST',
+        headers: initHeaders,
+        body: JSON.stringify({
+          snippet: {
+            title: finalTitle,
+            description: finalDescription,
+            tags: finalTags,
+            categoryId
+          },
+          status: {
+            privacyStatus,
+            selfDeclaredMadeForKids: madeForKids
+          }
+        })
+      }
+    );
+
+    if (!initResp.ok) {
+      const errText = await initResp.text().catch(() => '');
+      return res.status(initResp.status).json({
+        error: `YouTube upload init failed: ${errText.slice(0, 260) || initResp.statusText}`
+      });
+    }
+
+    const uploadUrl = initResp.headers.get('location');
+    if (!uploadUrl) {
+      return res.status(502).json({ error: 'YouTube did not return a resumable upload URL.' });
+    }
+
+    res.json({
+      ok: true,
+      simulated: false,
+      uploadUrl,
+      metadata: {
+        title: finalTitle,
+        description: finalDescription,
+        hashtags: cleanHashtags,
+        privacyStatus,
+        filename: body.filename || 'short.mp4',
+        fileSize,
+        channelTitle: cfg.channel?.title || 'YouTube Channel'
+      }
+    });
+  } catch (err) {
+    console.error('Publish init error:', err);
+    res.status(500).json({ error: err?.message || 'Failed to initiate YouTube upload.' });
+  }
+});
+
+/**
+ * Legacy/local multipart upload endpoint (used for direct server-side uploads when running locally).
+ */
+app.post('/api/publish', upload.single('video'), async (req, res) => {
+  const tempPath = req.file?.path;
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'Please upload a video file first.' });
+    }
+
+    const privacyStatus = ['public', 'unlisted', 'private'].includes(req.body.privacyStatus)
+      ? req.body.privacyStatus
+      : 'public';
+    const categoryId = String(req.body.categoryId || '24');
+    const madeForKids = req.body.madeForKids === 'true';
+    const simulate = req.body.simulate === 'true';
+
+    const { finalTitle, finalDescription, cleanHashtags, finalTags } = prepareMetadata(req.body);
+    if (!finalTitle) {
+      return res.status(400).json({ error: 'Video title is required.' });
+    }
+
+    if (simulate) {
+      const fakeId = `SIM_${Date.now().toString(36).toUpperCase()}`;
+      const record = {
+        id: `sh_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        createdAt: new Date().toISOString(),
+        videoId: fakeId,
+        url: '',
+        title: finalTitle,
+        description: finalDescription,
+        hashtags: cleanHashtags,
+        privacyStatus,
+        filename: req.file.originalname,
+        fileSize: req.file.size,
+        simulated: true,
+        channelTitle: 'Test Mode (Not Uploaded)'
+      };
+      if (!IS_VERCEL) addHistoryItem(record);
+      return res.json({
+        ok: true,
+        simulated: true,
+        video: record,
+        message: 'Test publish completed locally! Connect your YouTube channel in Settings to publish live.'
+      });
+    }
+
+    const cfg = getRequestConfig(req);
+    if (!cfg.googleClientId || !cfg.googleClientSecret) {
+      return res.status(400).json({
+        error: 'YouTube API credentials are not configured. Open Settings to add your Google OAuth credentials.',
+        code: 'OAUTH_NOT_CONFIGURED'
+      });
+    }
+    if (!cfg.tokens || (!cfg.tokens.refresh_token && !cfg.tokens.access_token)) {
+      return res.status(401).json({
+        error: 'Your YouTube channel is not connected yet. Click "Connect YouTube" first.',
+        code: 'NOT_CONNECTED'
+      });
+    }
+
+    const oauth2Client = createOAuthClient(cfg);
+    oauth2Client.setCredentials(cfg.tokens);
+
+    oauth2Client.on('tokens', (newTokens) => {
+      if (!IS_VERCEL) {
+        const latest = getConfig();
+        saveConfigPatch({ tokens: { ...latest.tokens, ...newTokens } });
+      }
+    });
+
+    const youtube = google.youtube({ version: 'v3', auth: oauth2Client });
+    const response = await youtube.videos.insert({
+      part: ['snippet', 'status'],
+      notifySubscribers: true,
+      requestBody: {
+        snippet: {
+          title: finalTitle,
+          description: finalDescription,
+          tags: finalTags,
+          categoryId
+        },
+        status: {
+          privacyStatus,
+          selfDeclaredMadeForKids: madeForKids
+        }
+      },
+      media: {
+        body: fs.createReadStream(tempPath)
+      }
+    });
+
+    const videoId = response.data.id;
+    const url = `https://www.youtube.com/shorts/${videoId}`;
+    const record = {
+      id: `sh_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      createdAt: new Date().toISOString(),
+      videoId,
+      url,
+      title: finalTitle,
+      description: finalDescription,
+      hashtags: cleanHashtags,
+      privacyStatus,
+      filename: req.file.originalname,
+      fileSize: req.file.size,
+      simulated: false,
+      channelTitle: cfg.channel?.title || 'YouTube Channel'
+    };
+    if (!IS_VERCEL) addHistoryItem(record);
+
+    res.json({
+      ok: true,
+      simulated: false,
+      video: record,
+      message: 'Short published directly to your YouTube channel!'
+    });
+  } catch (err) {
+    console.error('Publish error:', err);
+    const apiMessage =
+      err?.response?.data?.error?.message || err?.message || 'Upload failed.';
+    res.status(500).json({ error: apiMessage });
+  } finally {
+    if (tempPath && fs.existsSync(tempPath)) {
+      fs.unlink(tempPath, () => {});
+    }
+  }
+});
+
+app.get('/api/history', (_req, res) => {
+  if (IS_VERCEL) return res.json({ items: [], storageMode: 'browser' });
+  res.json({ items: getHistory(), storageMode: 'server' });
+});
+
+app.post('/api/history', (req, res) => {
+  const item = req.body || {};
+  if (IS_VERCEL) return res.json({ ok: true, item });
+  const saved = addHistoryItem(item);
+  res.json({ ok: true, item: saved });
+});
+
+app.delete('/api/history/:id', (req, res) => {
+  if (IS_VERCEL) return res.json({ ok: true });
+  const deleted = deleteHistoryItem(req.params.id);
+  res.json({ ok: deleted });
+});
+
+app.use((err, _req, res, _next) => {
+  if (err) {
+    return res.status(400).json({ error: err.message || 'Request failed.' });
+  }
+  res.status(500).json({ error: 'Unexpected server error.' });
+});
+
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`\n  ShortDrop Studio running at http://localhost:${PORT}\n`);
+  });
+}
+
+module.exports = app;
