@@ -34,6 +34,7 @@ const IS_VERCEL = Boolean(process.env.VERCEL);
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const UPLOAD_DIR = IS_VERCEL ? '/tmp/shortdrop-uploads' : path.join(__dirname, 'uploads');
+let geminiCooldownUntil = 0;
 
 function ensureUploadDir() {
   if (!fs.existsSync(UPLOAD_DIR)) {
@@ -399,6 +400,16 @@ app.post('/api/generate-metadata', async (req, res) => {
   const payload = req.body || {};
 
   if (cfg.geminiApiKey) {
+    if (Date.now() < geminiCooldownUntil) {
+      const waitSec = Math.ceil((geminiCooldownUntil - Date.now()) / 1000);
+      const fallback = generateSmartLocal(payload);
+      return res.json({
+        ...fallback,
+        rateLimited: true,
+        warning: `Gemini quota paused (${waitSec}s left). Used built-in smart generator.`
+      });
+    }
+
     try {
       const result = await generateWithGemini({
         apiKey: cfg.geminiApiKey,
@@ -414,11 +425,20 @@ app.post('/api/generate-metadata', async (req, res) => {
       });
       return res.json(result);
     } catch (err) {
-      console.warn('Gemini generation failed, falling back to smart local generator:', err.message);
+      const is429 = /\(429\)/.test(err.message || '');
+      if (is429) {
+        geminiCooldownUntil = Date.now() + 60 * 1000;
+        console.warn('Gemini rate limit (429) — cooling down for 60s and using built-in smart generator.');
+      } else {
+        console.warn('Gemini generation failed, falling back to smart local generator:', err.message);
+      }
       const fallback = generateSmartLocal(payload);
       return res.json({
         ...fallback,
-        warning: `Gemini AI unavailable (${err.message}). Used built-in generator instead.`
+        rateLimited: is429,
+        warning: is429
+          ? 'Gemini API quota reached (429). Used built-in smart generator instead (retrying Gemini after 60s).'
+          : `Gemini AI unavailable (${err.message.slice(0, 140)}). Used built-in generator instead.`
       });
     }
   }
@@ -571,7 +591,13 @@ app.post('/api/publish/init', async (req, res) => {
 
       let friendly = `[${target.title}] YouTube upload failed: ${ytMessage}`;
       if (reason === 'uploadLimitExceeded' || /exceeded the number of videos/i.test(ytMessage)) {
-        friendly = `[${target.title}] Daily upload limit reached. Verify phone at youtube.com/verify or wait up to 24 hours.`;
+        friendly = `[${target.title}] Channel daily upload limit reached. Verify phone at youtube.com/verify or wait up to 24 hours.`;
+      } else if (
+        reason === 'rateLimitExceeded' ||
+        reason === 'quotaExceeded' ||
+        /quota exceeded.*video uploads/i.test(ytMessage)
+      ) {
+        friendly = `[${target.title}] Google Cloud project daily YouTube upload quota reached (default limit is ~6 uploads/day across all channels). Resets at midnight Pacific Time (~1:30 PM IST).`;
       }
       return res.status(initResp.status).json({
         error: friendly,

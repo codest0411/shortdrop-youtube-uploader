@@ -743,6 +743,7 @@ async function generateMetadataForItem(item, { silent = false } = {}) {
       toast('Generated viral title, description & hashtags!', 'success');
     }
   }
+  return data;
 }
 
 async function generateSelectedMetadata() {
@@ -808,13 +809,22 @@ async function generateAllMetadata(targetItems = null) {
 
   let doneCount = 0;
   let failCount = 0;
+  let warnedRateLimit = false;
 
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     el('generateAllText').textContent = `Generating ${i + 1}/${items.length}…`;
     try {
-      await generateMetadataForItem(item, { silent: true });
+      const data = await generateMetadataForItem(item, { silent: true });
       doneCount += 1;
+      if (data?.rateLimited && !warnedRateLimit) {
+        warnedRateLimit = true;
+        toast('Gemini quota hit — finished remaining Shorts with the built-in smart generator.', 'info');
+      }
+      // Small pacing delay only when Gemini is active & not rate-limited
+      if (i < items.length - 1 && data?.source === 'gemini') {
+        await sleep(800);
+      }
     } catch (err) {
       failCount += 1;
       console.warn(`Generation failed for ${item.file.name}:`, err.message);
@@ -1288,6 +1298,21 @@ async function publishQueue({ simulate = false } = {}) {
           });
           toast(res.error || 'Channel disconnected — queue stopped.', 'error');
           openSettingsModal();
+          break outer;
+        }
+
+        // Project-wide daily YouTube API quota reset only happens at midnight PT — stop cleanly instead of spamming
+        if (res.reason === 'rateLimitExceeded' || res.reason === 'quotaExceeded' || /daily YouTube upload quota reached/i.test(res.error || '')) {
+          stoppedForAuth = true;
+          item.status = 'failed';
+          item.progress = 0;
+          item.error = res.error;
+          item.retryLabel = '';
+          showPublishError(res.error);
+          pending.slice(i + 1).forEach((rest) => {
+            if (rest.status === 'queued') rest.status = rest.title ? 'ready' : 'draft';
+          });
+          toast('Queue paused: Google Cloud daily YouTube upload quota reached (resets midnight PT / ~1:30 PM IST).', 'error');
           break outer;
         }
 
