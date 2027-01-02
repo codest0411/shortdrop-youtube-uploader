@@ -317,19 +317,29 @@
 
           <!-- Batch Queue Controls (shown when multiple videos are queued) -->
           <div class="queue-publish-bar hidden" id="queuePublishBar">
-            <label class="delay-select">
-              <span>Gap between uploads</span>
-              <select id="queueDelaySelect">
-                <option value="0">None</option>
-                <option value="5">5 sec</option>
-                <option value="15" selected>15 sec</option>
-                <option value="30">30 sec</option>
-              </select>
-            </label>
+            <div class="queue-options-group">
+              <label class="delay-select">
+                <span>Gap</span>
+                <select id="queueDelaySelect">
+                  <option value="0">None</option>
+                  <option value="5">5 sec</option>
+                  <option value="15" selected>15 sec</option>
+                  <option value="30">30 sec</option>
+                </select>
+              </label>
+              <label class="delay-select">
+                <span>On fail</span>
+                <select id="queueRetryModeSelect">
+                  <option value="retry" selected>Retry until done</option>
+                  <option value="skip">Skip &amp; continue</option>
+                </select>
+              </label>
+            </div>
             <div class="queue-publish-actions">
               <button type="button" class="btn btn-primary" id="publishQueueBtn">
                 <span id="publishQueueBtnText">Publish Queue</span>
               </button>
+              <button type="button" class="btn btn-secondary btn-sm hidden" id="retryNowBtn">Retry Now</button>
               <button type="button" class="btn btn-ghost danger hidden" id="stopQueueBtn">Stop Queue</button>
               <button type="button" class="btn btn-ghost hidden" id="simulateQueueBtn">Test Queue</button>
             </div>

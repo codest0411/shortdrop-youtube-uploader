@@ -22,7 +22,8 @@ const state = {
   isBatchGenerating: false,
   isPublishing: false,
   isQueuePublishing: false,
-  stopQueueRequested: false
+  stopQueueRequested: false,
+  retryNowRequested: false
 };
 
 const el = (id) => document.getElementById(id);
@@ -285,6 +286,7 @@ function statusLabel(item) {
     case 'ready': return 'Ready';
     case 'queued': return 'Queued';
     case 'uploading': return `${item.progress || 0}%`;
+    case 'retrying': return item.retryLabel || 'Retrying…';
     case 'published': return 'Published';
     case 'simulated': return 'Simulated';
     case 'failed': return 'Failed';
@@ -1149,6 +1151,20 @@ async function publishSelected({ simulate = false } = {}) {
   }
 }
 
+async function waitWithQueueControls(seconds, onTick) {
+  let remainingMs = seconds * 1000;
+  let lastShown = -1;
+  while (remainingMs > 0 && !state.stopQueueRequested && !state.retryNowRequested) {
+    const secs = Math.ceil(remainingMs / 1000);
+    if (secs !== lastShown) {
+      lastShown = secs;
+      if (onTick) onTick(secs);
+    }
+    await sleep(250);
+    remainingMs -= 250;
+  }
+}
+
 async function publishQueue({ simulate = false } = {}) {
   if (state.isQueuePublishing || state.isPublishing) return;
   saveActiveItemFromForm();
@@ -1173,18 +1189,24 @@ async function publishQueue({ simulate = false } = {}) {
   pending.forEach((item) => {
     item.status = 'queued';
     item.error = '';
+    item.retryLabel = '';
+    if (!Array.isArray(item.publishedChannelIds)) item.publishedChannelIds = [];
   });
 
   state.isQueuePublishing = true;
   state.stopQueueRequested = false;
+  state.retryNowRequested = false;
   el('publishBtn').disabled = true;
   el('simulateBtn').disabled = true;
+  el('retryNowBtn').classList.add('hidden');
+  el('stopQueueBtn').disabled = false;
   renderQueue();
 
   const delaySec = Number(el('queueDelaySelect').value || 0);
-  const limitedChannelIds = new Set();
+  const retryUntilDone = el('queueRetryModeSelect').value !== 'skip';
   let successUploads = 0;
   let failUploads = 0;
+  let stoppedForAuth = false;
 
   outer:
   for (let i = 0; i < pending.length; i++) {
@@ -1215,42 +1237,128 @@ async function publishQueue({ simulate = false } = {}) {
     for (let c = 0; c < targets.length; c++) {
       if (state.stopQueueRequested) break;
       const ch = targets[c];
-      if (ch && limitedChannelIds.has(ch.id)) {
+
+      // Skip channels that already succeeded for this specific video on a prior run
+      if (ch && item.publishedChannelIds.includes(ch.id)) {
         itemResults.push({
-          ok: false,
+          ok: true,
+          simulated: false,
           channelId: ch.id,
           channelTitle: ch.title,
-          error: `[${ch.title}] Skipped (daily upload limit reached earlier).`
+          video: item.videoRecord || { channelTitle: ch.title, privacyStatus: item.privacyStatus, url: '' }
         });
         continue;
       }
 
-      const prefix = targets.length > 1
+      const basePrefix = targets.length > 1
         ? `[Video ${i + 1}/${pending.length} • Ch ${c + 1}/${targets.length}] `
         : `[${i + 1}/${pending.length}] `;
 
-      const res = await publishSingleItem(item, { simulate, labelPrefix: prefix, channel: ch });
-      itemResults.push(res);
+      let attempt = 0;
+      let res = null;
 
-      if (res.ok) {
-        successUploads += 1;
-      } else {
-        failUploads += 1;
-        if (ch && (res.reason === 'uploadLimitExceeded' || /daily upload limit/i.test(res.error || ''))) {
-          limitedChannelIds.add(ch.id);
-          toast(`Paused uploads to "${ch.title}" (daily upload limit hit). Continuing other channels.`, 'error');
+      // Keep retrying THIS exact (video, channel) until pushed when retryUntilDone is ON
+      while (!state.stopQueueRequested) {
+        attempt += 1;
+        const attemptTag = attempt > 1 ? `Retry #${attempt - 1} — ` : '';
+        item.retryLabel = attempt > 1 ? `Retry #${attempt - 1}` : '';
+        res = await publishSingleItem(item, {
+          simulate,
+          labelPrefix: `${basePrefix}${attemptTag}`,
+          channel: ch
+        });
+
+        if (res.ok) {
+          item.retryLabel = '';
+          if (ch && !res.simulated && !item.publishedChannelIds.includes(ch.id)) {
+            item.publishedChannelIds.push(ch.id);
+          }
+          break;
         }
+
+        // Unrecoverable auth/config errors — stop immediately so user can fix in Settings
+        if (res.code === 'OAUTH_NOT_CONFIGURED' || res.code === 'NOT_CONNECTED') {
+          stoppedForAuth = true;
+          item.status = 'failed';
+          item.progress = 0;
+          item.error = res.error;
+          item.retryLabel = '';
+          pending.slice(i + 1).forEach((rest) => {
+            if (rest.status === 'queued') rest.status = rest.title ? 'ready' : 'draft';
+          });
+          toast(res.error || 'Channel disconnected — queue stopped.', 'error');
+          openSettingsModal();
+          break outer;
+        }
+
+        if (!retryUntilDone) {
+          break;
+        }
+
+        // Hold queue on THIS video/channel and retry after backoff countdown
+        const isLimit = res.reason === 'uploadLimitExceeded' || /daily upload limit/i.test(res.error || '');
+        const waitSec = isLimit ? 60 : Math.min(30, attempt * 5);
+
+        item.status = 'retrying';
+        item.progress = 0;
+        item.error = res.error || 'Upload failed — retrying…';
+        el('retryNowBtn').classList.remove('hidden');
+        showPublishError(`${res.error || 'Upload failed.'} — Holding queue and retrying automatically (attempt #${attempt + 1})…`);
+        if (attempt === 1) {
+          toast(`Upload failed — queue stopped on "${item.title || item.file.name}" and retrying until it succeeds.`, 'error');
+        }
+        renderQueue();
+
+        state.retryNowRequested = false;
+        await waitWithQueueControls(waitSec, (secs) => {
+          item.retryLabel = `Retry #${attempt} in ${secs}s`;
+          el('progressWrap').classList.remove('hidden');
+          el('progressBar').style.width = '0%';
+          el('progressPct').textContent = `${secs}s`;
+          el('progressLabel').textContent = `${basePrefix}Failed — retrying same video in ${secs}s (attempt #${attempt + 1})…`;
+          renderQueue();
+        });
+        el('retryNowBtn').classList.add('hidden');
+
+        if (state.stopQueueRequested) {
+          item.status = 'failed';
+          item.retryLabel = '';
+          break;
+        }
+      }
+
+      if (res) {
+        itemResults.push(res);
+        if (res.ok) {
+          successUploads += 1;
+        } else {
+          failUploads += 1;
+        }
+      }
+
+      if (state.stopQueueRequested) {
+        pending.slice(i + 1).forEach((rest) => {
+          if (rest.status === 'queued') rest.status = rest.title ? 'ready' : 'draft';
+        });
+        toast('Queue stopped. Click Publish Queue anytime to retry from this failed video.', 'info');
+        break outer;
       }
     }
 
     const okForItem = itemResults.filter((r) => r.ok);
     const failForItem = itemResults.filter((r) => !r.ok);
-    if (okForItem.length) {
+    if (okForItem.length === targets.length && okForItem.length > 0) {
       const lastOk = okForItem[okForItem.length - 1];
       item.status = lastOk.simulated ? 'simulated' : 'published';
       item.progress = 100;
       item.videoRecord = lastOk.video;
-      item.error = failForItem.length ? failForItem.map((f) => f.error).join(' | ') : '';
+      item.error = '';
+    } else if (okForItem.length > 0 && !retryUntilDone) {
+      const lastOk = okForItem[okForItem.length - 1];
+      item.status = lastOk.simulated ? 'simulated' : 'published';
+      item.progress = 100;
+      item.videoRecord = lastOk.video;
+      item.error = failForItem.map((f) => f.error).join(' | ');
     } else {
       item.status = 'failed';
       item.progress = 0;
@@ -1262,37 +1370,28 @@ async function publishQueue({ simulate = false } = {}) {
     else if (failForItem.length) showPublishError(failForItem[0].error);
     renderQueue();
 
-    // Stop entire queue if EVERY selected channel hit its daily upload limit
-    if (!simulate && limitedChannelIds.size >= targets.length) {
-      pending.slice(i + 1).forEach((rest) => {
-        if (rest.status === 'queued') rest.status = rest.title ? 'ready' : 'draft';
-      });
-      toast('Queue stopped: all selected channels reached their daily upload limit.', 'error');
-      break outer;
-    }
-
+    // Wait gap ONLY before moving to next video
     if (i < pending.length - 1 && delaySec > 0 && !state.stopQueueRequested) {
-      for (let s = delaySec; s > 0; s--) {
-        if (state.stopQueueRequested) break;
-        el('progressLabel').textContent = `Waiting ${s}s before next video (${i + 2}/${pending.length})…`;
-        await sleep(1000);
-      }
+      await waitWithQueueControls(delaySec, (secs) => {
+        el('progressLabel').textContent = `Waiting ${secs}s before next video (${i + 2}/${pending.length})…`;
+      });
     }
   }
 
   state.isQueuePublishing = false;
   state.stopQueueRequested = false;
+  state.retryNowRequested = false;
+  el('retryNowBtn').classList.add('hidden');
   el('publishBtn').disabled = false;
   el('simulateBtn').disabled = false;
   renderQueue();
 
-  const label = simulate ? 'simulated' : 'published';
-  toast(
-    failUploads === 0
-      ? `Queue complete! ${successUploads} upload${successUploads === 1 ? '' : 's'} ${label}.`
-      : `Queue finished: ${successUploads} ${label}, ${failUploads} failed/skipped.`,
-    failUploads === 0 ? 'success' : 'error'
-  );
+  if (!stoppedForAuth && !failUploads) {
+    const label = simulate ? 'simulated' : 'published';
+    toast(`Queue complete! ${successUploads} upload${successUploads === 1 ? '' : 's'} ${label}.`, 'success');
+  } else if (!stoppedForAuth && failUploads) {
+    toast(`Queue finished: ${successUploads} done, ${failUploads} failed.`, 'error');
+  }
 }
 
 // ---------- Status & Settings ----------
@@ -1835,10 +1934,15 @@ el('publishBtn').addEventListener('click', () => publishSelected({ simulate: fal
 el('simulateBtn').addEventListener('click', () => publishSelected({ simulate: true }));
 el('publishQueueBtn').addEventListener('click', () => publishQueue({ simulate: false }));
 el('simulateQueueBtn').addEventListener('click', () => publishQueue({ simulate: true }));
+el('retryNowBtn').addEventListener('click', () => {
+  state.retryNowRequested = true;
+  el('retryNowBtn').classList.add('hidden');
+});
 el('stopQueueBtn').addEventListener('click', () => {
   state.stopQueueRequested = true;
   el('stopQueueBtn').disabled = true;
-  toast('Stopping queue after current video finishes…', 'info');
+  el('retryNowBtn').classList.add('hidden');
+  toast('Stopping queue…', 'info');
 });
 
 el('refreshAnalyticsBtn').addEventListener('click', loadAnalytics);

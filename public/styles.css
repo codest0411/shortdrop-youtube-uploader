@@ -658,9 +658,21 @@ body {
   color: #a5b4fc;
 }
 
+.queue-status.retrying {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fde68a;
+}
+
 .queue-status.failed {
   background: var(--accent-soft);
   color: #ff8597;
+}
+
+.queue-options-group {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
 }
 
 .queue-mini-progress {
