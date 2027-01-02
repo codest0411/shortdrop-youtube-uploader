@@ -736,6 +736,218 @@ app.post('/api/publish', upload.single('video'), async (req, res) => {
   }
 });
 
+function parseIsoDuration(iso) {
+  const m = String(iso || '').match(/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/);
+  if (!m) return 0;
+  return Number(m[1] || 0) * 3600 + Number(m[2] || 0) * 60 + Number(m[3] || 0);
+}
+
+app.get('/api/analytics', async (req, res) => {
+  try {
+    const cfg = getRequestConfig(req);
+    const channels = cfg.channels || [];
+    if (!channels.length) {
+      return res.json({
+        ok: true,
+        updatedAt: new Date().toISOString(),
+        totals: {
+          channels: 0,
+          subscribers: 0,
+          totalViews: 0,
+          totalVideos: 0,
+          recentViews: 0,
+          recentLikes: 0,
+          recentComments: 0,
+          engagementRate: 0
+        },
+        channels: [],
+        videos: []
+      });
+    }
+
+    const filterId = req.query.channelId ? String(req.query.channelId) : '';
+    const targets = filterId ? channels.filter((c) => c.id === filterId) : channels;
+
+    const channelResults = [];
+    const allVideos = [];
+    let updatedChannelList = null;
+
+    for (const target of targets) {
+      try {
+        const oauth2Client = createOAuthClient(cfg);
+        oauth2Client.setCredentials(target.tokens);
+        const tokenRes = await oauth2Client.getAccessToken();
+        if (!tokenRes?.token && !oauth2Client.credentials?.access_token) {
+          throw new Error('Access token could not be refreshed. Please reconnect this channel.');
+        }
+
+        // Persist refreshed access token if changed
+        if (
+          oauth2Client.credentials?.access_token &&
+          oauth2Client.credentials.access_token !== target.tokens.access_token
+        ) {
+          updatedChannelList = upsertChannel(updatedChannelList || channels, {
+            ...target,
+            tokens: { ...target.tokens, ...oauth2Client.credentials }
+          });
+        }
+
+        const youtube = google.youtube({ version: 'v3', auth: oauth2Client });
+        const chResp = await youtube.channels.list({
+          part: ['snippet', 'statistics', 'contentDetails'],
+          mine: true
+        });
+        const chItem = chResp.data.items?.[0];
+        if (!chItem) {
+          throw new Error('YouTube channel metadata not found.');
+        }
+
+        const chStats = chItem.statistics || {};
+        const chInfo = {
+          id: chItem.id,
+          title: chItem.snippet?.title || target.title,
+          handle: chItem.snippet?.customUrl || target.handle || '',
+          avatar: chItem.snippet?.thumbnails?.default?.url || target.avatar || '',
+          subscriberCount: Number(chStats.subscriberCount || 0),
+          viewCount: Number(chStats.viewCount || 0),
+          videoCount: Number(chStats.videoCount || 0),
+          url: chItem.snippet?.customUrl
+            ? `https://www.youtube.com/${chItem.snippet.customUrl}`
+            : `https://www.youtube.com/channel/${chItem.id}`,
+          recentViews: 0,
+          recentLikes: 0,
+          recentComments: 0,
+          engagementRate: 0,
+          error: null
+        };
+
+        const uploadsPlaylistId = chItem.contentDetails?.relatedPlaylists?.uploads;
+        let videoIds = [];
+        if (uploadsPlaylistId) {
+          const plResp = await youtube.playlistItems.list({
+            part: ['contentDetails'],
+            playlistId: uploadsPlaylistId,
+            maxResults: 25
+          });
+          videoIds = (plResp.data.items || [])
+            .map((it) => it.contentDetails?.videoId)
+            .filter(Boolean);
+        }
+
+        if (videoIds.length) {
+          const vidResp = await youtube.videos.list({
+            part: ['snippet', 'statistics', 'contentDetails', 'status'],
+            id: videoIds
+          });
+
+          for (const v of vidResp.data.items || []) {
+            const views = Number(v.statistics?.viewCount || 0);
+            const likes = Number(v.statistics?.likeCount || 0);
+            const comments = Number(v.statistics?.commentCount || 0);
+            const durationSec = parseIsoDuration(v.contentDetails?.duration);
+            const isShort = durationSec > 0 && durationSec <= 180;
+            const engagementRate = views > 0 ? ((likes + comments) / views) * 100 : 0;
+
+            chInfo.recentViews += views;
+            chInfo.recentLikes += likes;
+            chInfo.recentComments += comments;
+
+            allVideos.push({
+              id: v.id,
+              channelId: chInfo.id,
+              channelTitle: chInfo.title,
+              channelAvatar: chInfo.avatar,
+              title: v.snippet?.title || 'Untitled',
+              publishedAt: v.snippet?.publishedAt || '',
+              thumbnail:
+                v.snippet?.thumbnails?.medium?.url ||
+                v.snippet?.thumbnails?.default?.url ||
+                '',
+              durationSec,
+              isShort,
+              privacyStatus: v.status?.privacyStatus || 'public',
+              views,
+              likes,
+              comments,
+              engagementRate: Number(engagementRate.toFixed(2)),
+              url: isShort
+                ? `https://www.youtube.com/shorts/${v.id}`
+                : `https://www.youtube.com/watch?v=${v.id}`
+            });
+          }
+        }
+
+        chInfo.engagementRate = chInfo.recentViews > 0
+          ? Number((((chInfo.recentLikes + chInfo.recentComments) / chInfo.recentViews) * 100).toFixed(2))
+          : 0;
+
+        channelResults.push(chInfo);
+      } catch (chErr) {
+        const msg = chErr?.response?.data?.error?.message || chErr?.message || 'Failed to load analytics.';
+        console.warn(`Analytics error [${target.title}]:`, msg);
+        channelResults.push({
+          id: target.id,
+          title: target.title,
+          handle: target.handle || '',
+          avatar: target.avatar || '',
+          subscriberCount: Number(target.subscriberCount || 0),
+          viewCount: 0,
+          videoCount: 0,
+          url: `https://www.youtube.com/channel/${target.id}`,
+          recentViews: 0,
+          recentLikes: 0,
+          recentComments: 0,
+          engagementRate: 0,
+          error: msg
+        });
+      }
+    }
+
+    if (updatedChannelList) {
+      persistChannels(req, res, updatedChannelList);
+    }
+
+    const totals = channelResults.reduce(
+      (acc, ch) => {
+        acc.channels += 1;
+        acc.subscribers += ch.subscriberCount;
+        acc.totalViews += ch.viewCount;
+        acc.totalVideos += ch.videoCount;
+        acc.recentViews += ch.recentViews;
+        acc.recentLikes += ch.recentLikes;
+        acc.recentComments += ch.recentComments;
+        return acc;
+      },
+      {
+        channels: 0,
+        subscribers: 0,
+        totalViews: 0,
+        totalVideos: 0,
+        recentViews: 0,
+        recentLikes: 0,
+        recentComments: 0,
+        engagementRate: 0
+      }
+    );
+    totals.engagementRate = totals.recentViews > 0
+      ? Number((((totals.recentLikes + totals.recentComments) / totals.recentViews) * 100).toFixed(2))
+      : 0;
+
+    allVideos.sort((a, b) => b.views - a.views);
+
+    res.json({
+      ok: true,
+      updatedAt: new Date().toISOString(),
+      totals,
+      channels: channelResults,
+      videos: allVideos
+    });
+  } catch (err) {
+    console.error('Analytics error:', err);
+    res.status(500).json({ error: err?.message || 'Could not load YouTube analytics.' });
+  }
+});
+
 app.get('/api/history', (_req, res) => {
   if (IS_VERCEL) return res.json({ items: [], storageMode: 'browser' });
   res.json({ items: getHistory(), storageMode: 'server' });

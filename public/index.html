@@ -27,6 +27,7 @@
 
       <nav class="nav-tabs" aria-label="Primary navigation">
         <button class="nav-tab active" data-tab="studio">Studio</button>
+        <button class="nav-tab" data-tab="analytics">Analytics</button>
         <button class="nav-tab" data-tab="history">
           Published <span class="badge-count" id="historyCount">0</span>
         </button>
@@ -356,6 +357,88 @@
           <div class="result-card hidden" id="resultCard"></div>
         </section>
       </div>
+    </main>
+
+    <!-- Analytics View -->
+    <main class="view" id="view-analytics">
+      <section class="panel analytics-panel">
+        <div class="panel-head analytics-head">
+          <div>
+            <h2>Multi-Channel Analytics</h2>
+            <p class="panel-subtitle" id="analyticsUpdated">Live views, likes, comments &amp; top Shorts across your linked YouTube channels.</p>
+          </div>
+          <div class="analytics-controls">
+            <select id="analyticsChannelFilter" aria-label="Filter by channel">
+              <option value="">All Linked Channels</option>
+            </select>
+            <select id="analyticsSortSelect" aria-label="Sort videos">
+              <option value="views">Most Views</option>
+              <option value="likes">Most Likes</option>
+              <option value="comments">Most Comments</option>
+              <option value="engagement">Highest Engagement</option>
+              <option value="newest">Newest First</option>
+            </select>
+            <button type="button" class="btn btn-secondary" id="refreshAnalyticsBtn">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="23 4 23 10 17 10"></polyline>
+                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+              </svg>
+              <span>Refresh</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="analyticsContent">
+          <div class="analytics-empty" id="analyticsEmpty">
+            Connect at least one YouTube channel in Settings to view live channel &amp; Shorts analytics.
+          </div>
+
+          <!-- KPI Strip -->
+          <div class="kpi-grid hidden" id="kpiGrid">
+            <div class="kpi-card">
+              <span class="kpi-label">Total Channel Views</span>
+              <strong class="kpi-value" id="kpiViews">0</strong>
+              <span class="kpi-sub" id="kpiViewsSub">Across 0 channels</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Subscribers</span>
+              <strong class="kpi-value" id="kpiSubs">0</strong>
+              <span class="kpi-sub" id="kpiSubsSub">Total audience</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Engagement Rate</span>
+              <strong class="kpi-value" id="kpiEngagement">0%</strong>
+              <span class="kpi-sub" id="kpiLikesSub">0 likes • 0 comments</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Total Uploads</span>
+              <strong class="kpi-value" id="kpiVideos">0</strong>
+              <span class="kpi-sub" id="kpiAvgSub">Avg 0 views / recent video</span>
+            </div>
+          </div>
+
+          <!-- Per-Channel Breakdown -->
+          <div class="analytics-section hidden" id="channelBreakdownSection">
+            <h3 class="section-heading">Channel Breakdown</h3>
+            <div class="channel-stats-grid" id="channelStatsGrid"></div>
+          </div>
+
+          <!-- Top Performing Bar Chart -->
+          <div class="analytics-section hidden" id="topChartSection">
+            <h3 class="section-heading">Top Performing Shorts &amp; Videos</h3>
+            <div class="top-bars-card" id="topBarsCard"></div>
+          </div>
+
+          <!-- Video Table -->
+          <div class="analytics-section hidden" id="videosTableSection">
+            <div class="section-title-row" style="margin-bottom:10px;">
+              <h3 class="section-heading" style="margin:0;">Recent Videos Performance</h3>
+              <span class="counter" id="analyticsVideoCount">0 videos</span>
+            </div>
+            <div class="analytics-video-list" id="analyticsVideoList"></div>
+          </div>
+        </div>
+      </section>
     </main>
 
     <!-- Published History View -->

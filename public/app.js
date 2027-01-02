@@ -16,6 +16,8 @@ const state = {
     niches: []
   },
   selectedChannelIds: new Set(),
+  analyticsData: null,
+  isLoadingAnalytics: false,
   isGenerating: false,
   isBatchGenerating: false,
   isPublishing: false,
@@ -1506,6 +1508,197 @@ async function loadHistory() {
   }
 }
 
+// ---------- Multi-Channel Analytics Dashboard ----------
+
+function formatCompact(n) {
+  const num = Number(n || 0);
+  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1)}M`;
+  if (num >= 1_000) return `${(num / 1_000).toFixed(1)}K`;
+  return num.toLocaleString();
+}
+
+function populateAnalyticsChannelFilter() {
+  const select = el('analyticsChannelFilter');
+  const prev = select.value;
+  const linked = getLinkedChannels();
+  select.innerHTML = `<option value="">All Linked Channels</option>` +
+    linked.map((ch) => `<option value="${escapeHtml(ch.id)}">${escapeHtml(ch.title)}</option>`).join('');
+  if (linked.some((ch) => ch.id === prev)) {
+    select.value = prev;
+  }
+}
+
+function sortAnalyticsVideos(videos, mode) {
+  const copy = [...videos];
+  switch (mode) {
+    case 'likes': return copy.sort((a, b) => b.likes - a.likes);
+    case 'comments': return copy.sort((a, b) => b.comments - a.comments);
+    case 'engagement': return copy.sort((a, b) => b.engagementRate - a.engagementRate);
+    case 'newest': return copy.sort((a, b) => new Date(b.publishedAt || 0) - new Date(a.publishedAt || 0));
+    default: return copy.sort((a, b) => b.views - a.views);
+  }
+}
+
+function renderAnalytics() {
+  const data = state.analyticsData;
+  const empty = el('analyticsEmpty');
+  const kpiGrid = el('kpiGrid');
+  const breakdownSec = el('channelBreakdownSection');
+  const chartSec = el('topChartSection');
+  const tableSec = el('videosTableSection');
+
+  if (!data || !data.channels || !data.channels.length) {
+    empty.classList.remove('hidden');
+    empty.textContent = 'Connect at least one YouTube channel in Settings to view live channel & Shorts analytics.';
+    kpiGrid.classList.add('hidden');
+    breakdownSec.classList.add('hidden');
+    chartSec.classList.add('hidden');
+    tableSec.classList.add('hidden');
+    return;
+  }
+
+  empty.classList.add('hidden');
+  kpiGrid.classList.remove('hidden');
+  breakdownSec.classList.remove('hidden');
+
+  const t = data.totals;
+  el('kpiViews').textContent = formatCompact(t.totalViews);
+  el('kpiViewsSub').textContent = `Across ${t.channels} channel${t.channels === 1 ? '' : 's'}`;
+  el('kpiSubs').textContent = formatCompact(t.subscribers);
+  el('kpiSubsSub').textContent = `${t.subscribers.toLocaleString()} total subscribers`;
+  el('kpiEngagement').textContent = `${t.engagementRate}%`;
+  el('kpiLikesSub').textContent = `${formatCompact(t.recentLikes)} likes • ${formatCompact(t.recentComments)} comments`;
+  el('kpiVideos').textContent = t.totalVideos.toLocaleString();
+  const avgViews = data.videos.length ? Math.round(t.recentViews / data.videos.length) : 0;
+  el('kpiAvgSub').textContent = `Avg ${formatCompact(avgViews)} views / recent video`;
+
+  el('analyticsUpdated').textContent = `Updated ${new Date(data.updatedAt).toLocaleTimeString()} • Showing latest up to 25 uploads per channel`;
+
+  // Channel Breakdown cards
+  const chGrid = el('channelStatsGrid');
+  chGrid.innerHTML = data.channels.map((ch) => {
+    const avatarHtml = ch.avatar
+      ? `<img src="${escapeHtml(ch.avatar)}" alt="" />`
+      : `<div class="channel-stat-avatar">${escapeHtml((ch.title || 'Y').charAt(0).toUpperCase())}</div>`;
+    const errHtml = ch.error
+      ? `<div class="warning-banner" style="padding:8px 10px;font-size:11.5px;">${escapeHtml(ch.error)}</div>`
+      : '';
+    return `
+      <div class="channel-stat-card${ch.error ? ' has-error' : ''}">
+        <div class="channel-stat-top">
+          <div class="channel-stat-id">
+            ${avatarHtml}
+            <div style="min-width:0;">
+              <strong>${escapeHtml(ch.title)}</strong>
+              <span>${escapeHtml(ch.handle || 'YouTube Channel')}</span>
+            </div>
+          </div>
+          <a class="mini-copy" href="${escapeHtml(ch.url)}" target="_blank" rel="noreferrer" style="text-decoration:none;">Open ↗</a>
+        </div>
+        ${errHtml}
+        <div class="channel-mini-kpis">
+          <div class="channel-mini-kpi"><strong>${formatCompact(ch.subscriberCount)}</strong><span>Subs</span></div>
+          <div class="channel-mini-kpi"><strong>${formatCompact(ch.viewCount)}</strong><span>Views</span></div>
+          <div class="channel-mini-kpi"><strong>${formatCompact(ch.videoCount)}</strong><span>Videos</span></div>
+          <div class="channel-mini-kpi"><strong>${ch.engagementRate}%</strong><span>Engage</span></div>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  // Videos & Top Chart
+  const videos = sortAnalyticsVideos(data.videos || [], el('analyticsSortSelect').value);
+  if (!videos.length) {
+    chartSec.classList.add('hidden');
+    tableSec.classList.remove('hidden');
+    el('analyticsVideoCount').textContent = '0 videos';
+    el('analyticsVideoList').innerHTML = `<div class="history-empty">No uploaded videos found yet on the selected channel(s). Publish your first Short in Studio!</div>`;
+    return;
+  }
+
+  chartSec.classList.remove('hidden');
+  tableSec.classList.remove('hidden');
+  el('analyticsVideoCount').textContent = `${videos.length} video${videos.length === 1 ? '' : 's'}`;
+
+  const topSix = [...videos].sort((a, b) => b.views - a.views).slice(0, 6);
+  const maxViews = Math.max(1, ...topSix.map((v) => v.views));
+  el('topBarsCard').innerHTML = topSix.map((v) => {
+    const pct = Math.max(v.views > 0 ? 4 : 0, Math.round((v.views / maxViews) * 100));
+    return `
+      <div class="bar-row" title="${escapeHtml(`${v.title} — ${v.views.toLocaleString()} views`)}">
+        <div class="bar-meta">
+          <span class="bar-title">${escapeHtml(v.title)} <span style="color:var(--text-muted);font-weight:400;">(${escapeHtml(v.channelTitle)})</span></span>
+          <span class="bar-val">${formatCompact(v.views)} views</span>
+        </div>
+        <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+      </div>
+    `;
+  }).join('');
+
+  el('analyticsVideoList').innerHTML = videos.map((v) => {
+    const date = v.publishedAt ? new Date(v.publishedAt).toLocaleDateString() : '';
+    const typeBadge = v.isShort
+      ? `<span class="status-badge sim">Short • ${escapeHtml(formatDuration(v.durationSec))}</span>`
+      : `<span class="channel-badge-sm">${escapeHtml(formatDuration(v.durationSec))}</span>`;
+    return `
+      <article class="analytics-video-row">
+        <img class="analytics-thumb" src="${escapeHtml(v.thumbnail)}" alt="" loading="lazy" />
+        <div class="analytics-video-info">
+          <h4 title="${escapeHtml(v.title)}">${escapeHtml(v.title)}</h4>
+          <div class="history-meta" style="margin-bottom:0;">
+            <span class="channel-badge-sm">${escapeHtml(v.channelTitle)}</span>
+            ${typeBadge}
+            <span>${escapeHtml(v.privacyStatus)}</span>
+            <span>${escapeHtml(date)}</span>
+          </div>
+        </div>
+        <div class="analytics-video-metrics">
+          <div class="metric-pill"><strong>${formatCompact(v.views)}</strong><span>Views</span></div>
+          <div class="metric-pill"><strong>${formatCompact(v.likes)}</strong><span>Likes</span></div>
+          <div class="metric-pill"><strong>${formatCompact(v.comments)}</strong><span>Comments</span></div>
+          <div class="metric-pill"><strong>${v.engagementRate}%</strong><span>Engage</span></div>
+        </div>
+        <a class="btn btn-secondary btn-sm" href="${escapeHtml(v.url)}" target="_blank" rel="noreferrer">Watch ↗</a>
+      </article>
+    `;
+  }).join('');
+}
+
+async function loadAnalytics() {
+  if (state.isLoadingAnalytics) return;
+  populateAnalyticsChannelFilter();
+
+  if (!getLinkedChannels().length) {
+    state.analyticsData = { channels: [], videos: [], totals: {} };
+    renderAnalytics();
+    return;
+  }
+
+  state.isLoadingAnalytics = true;
+  const btn = el('refreshAnalyticsBtn');
+  const orig = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = `<svg class="spin" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-6.219-8.56"></path></svg><span>Loading…</span>`;
+
+  try {
+    const channelId = el('analyticsChannelFilter').value;
+    const qs = channelId ? `?channelId=${encodeURIComponent(channelId)}` : '';
+    const resp = await fetch(`/api/analytics${qs}`);
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || 'Could not load analytics.');
+    state.analyticsData = data;
+    renderAnalytics();
+  } catch (err) {
+    toast(err.message || 'Could not load analytics.', 'error');
+    el('analyticsEmpty').classList.remove('hidden');
+    el('analyticsEmpty').textContent = err.message || 'Could not load analytics.';
+  } finally {
+    state.isLoadingAnalytics = false;
+    btn.disabled = false;
+    btn.innerHTML = orig;
+  }
+}
+
 // ---------- Tabs ----------
 
 function switchTab(tab) {
@@ -1516,6 +1709,7 @@ function switchTab(tab) {
     v.classList.toggle('active', v.id === `view-${tab}`);
   });
   if (tab === 'history') loadHistory();
+  if (tab === 'analytics') loadAnalytics();
 }
 
 // ---------- Event Listeners ----------
@@ -1646,6 +1840,10 @@ el('stopQueueBtn').addEventListener('click', () => {
   el('stopQueueBtn').disabled = true;
   toast('Stopping queue after current video finishes…', 'info');
 });
+
+el('refreshAnalyticsBtn').addEventListener('click', loadAnalytics);
+el('analyticsChannelFilter').addEventListener('change', loadAnalytics);
+el('analyticsSortSelect').addEventListener('change', renderAnalytics);
 
 el('selectAllChannelsBtn').addEventListener('click', () => {
   getLinkedChannels().forEach((ch) => state.selectedChannelIds.add(ch.id));
