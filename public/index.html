@@ -52,14 +52,17 @@
         <!-- Left Column: Upload & Phone Preview -->
         <section class="panel preview-panel">
           <div class="panel-head">
-            <h2>1. Upload Your Short</h2>
-            <button class="text-btn hidden" id="replaceVideoBtn">Replace video</button>
+            <h2>1. Upload Your Shorts</h2>
+            <div class="head-actions">
+              <button class="text-btn hidden" id="addMoreVideosBtn">+ Add more</button>
+              <button class="text-btn hidden" id="clearQueueBtn">Clear all</button>
+            </div>
           </div>
 
-          <input type="file" id="videoInput" accept="video/mp4,video/quicktime,video/webm,video/*" hidden />
+          <input type="file" id="videoInput" accept="video/mp4,video/quicktime,video/webm,video/*" multiple hidden />
 
           <!-- Dropzone -->
-          <div class="dropzone" id="dropzone" role="button" tabindex="0" aria-label="Upload a short video">
+          <div class="dropzone" id="dropzone" role="button" tabindex="0" aria-label="Upload short videos">
             <div class="dropzone-icon">
               <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
@@ -67,12 +70,12 @@
                 <line x1="12" y1="3" x2="12" y2="15"></line>
               </svg>
             </div>
-            <h3>Drop your Short here</h3>
-            <p>or <span class="link-accent">browse files</span> from your computer</p>
+            <h3>Drop one or multiple Shorts here</h3>
+            <p>or <span class="link-accent">browse files</span> to build an upload queue</p>
             <div class="dropzone-specs">
+              <span>Multi-select supported</span>
               <span>MP4 / MOV / WebM</span>
-              <span>9:16 Vertical</span>
-              <span>Max 256 MB</span>
+              <span>Max 256 MB each</span>
             </div>
           </div>
 
@@ -116,6 +119,23 @@
               <span class="meta-chip" id="metaSize">—</span>
             </div>
             <div class="warning-banner hidden" id="videoWarning"></div>
+          </div>
+
+          <!-- Multi-Video Queue -->
+          <div class="queue-card hidden" id="queueCard">
+            <div class="queue-head">
+              <div>
+                <strong>Upload Queue</strong>
+                <span class="queue-summary" id="queueSummary">0 videos</span>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="generateAllBtn">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"></path>
+                </svg>
+                <span id="generateAllText">Auto-Generate All</span>
+              </button>
+            </div>
+            <div class="queue-list" id="queueList"></div>
           </div>
 
           <!-- Context Controls -->
@@ -166,12 +186,14 @@
                 <button type="button" class="inline-link" id="enableGeminiLink">Enable Gemini Vision AI</button>
               </p>
             </div>
-            <button type="button" class="btn btn-secondary" id="generateBtn">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"></path>
-              </svg>
-              <span>Auto-Generate</span>
-            </button>
+            <div class="head-actions">
+              <button type="button" class="btn btn-secondary" id="generateBtn">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"></path>
+                </svg>
+                <span>Auto-Generate</span>
+              </button>
+            </div>
           </div>
 
           <!-- Title Suggestions -->
@@ -276,6 +298,26 @@
             </div>
             <div class="progress-track">
               <div class="progress-bar" id="progressBar"></div>
+            </div>
+          </div>
+
+          <!-- Batch Queue Controls (shown when multiple videos are queued) -->
+          <div class="queue-publish-bar hidden" id="queuePublishBar">
+            <label class="delay-select">
+              <span>Gap between uploads</span>
+              <select id="queueDelaySelect">
+                <option value="0">None</option>
+                <option value="5">5 sec</option>
+                <option value="15" selected>15 sec</option>
+                <option value="30">30 sec</option>
+              </select>
+            </label>
+            <div class="queue-publish-actions">
+              <button type="button" class="btn btn-primary" id="publishQueueBtn">
+                <span id="publishQueueBtnText">Publish Queue</span>
+              </button>
+              <button type="button" class="btn btn-ghost danger hidden" id="stopQueueBtn">Stop Queue</button>
+              <button type="button" class="btn btn-ghost hidden" id="simulateQueueBtn">Test Queue</button>
             </div>
           </div>
 

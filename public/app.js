@@ -1,15 +1,12 @@
 const state = {
-  file: null,
-  videoUrl: null,
-  duration: 0,
-  width: 0,
-  height: 0,
-  frames: [],
+  queue: [],
+  activeId: null,
   tone: 'hype',
   hashtags: ['#Shorts', '#Viral', '#Trending'],
   tags: ['shorts', 'viral', 'trending'],
   titleSuggestions: [],
   status: {
+    storageMode: 'server',
     geminiConfigured: false,
     oauthConfigured: false,
     youtubeConnected: false,
@@ -18,10 +15,18 @@ const state = {
     niches: []
   },
   isGenerating: false,
-  isPublishing: false
+  isBatchGenerating: false,
+  isPublishing: false,
+  isQueuePublishing: false,
+  stopQueueRequested: false
 };
 
 const el = (id) => document.getElementById(id);
+const BROWSER_HISTORY_KEY = 'shortdrop_history_v1';
+
+function uid() {
+  return `q_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
 
 function toast(message, type = 'info') {
   const container = el('toastContainer');
@@ -33,7 +38,7 @@ function toast(message, type = 'info') {
     div.style.opacity = '0';
     div.style.transition = 'opacity 0.2s ease';
     setTimeout(() => div.remove(), 220);
-  }, 3600);
+  }, 3800);
 }
 
 function formatBytes(bytes) {
@@ -63,6 +68,135 @@ function formatSubs(count) {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M subscribers`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K subscribers`;
   return `${n} subscribers`;
+}
+
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getActiveItem() {
+  return state.queue.find((item) => item.id === state.activeId) || null;
+}
+
+// ---------- Sync Form <-> Active Queue Item ----------
+
+function saveActiveItemFromForm() {
+  const item = getActiveItem();
+  if (!item) return;
+  item.title = el('titleInput').value;
+  item.description = el('descInput').value;
+  item.hashtags = [...state.hashtags];
+  item.tags = [...state.tags];
+  item.titleSuggestions = [...state.titleSuggestions];
+  item.niche = el('nicheSelect').value || 'general';
+  item.tone = state.tone;
+  item.topic = el('topicInput').value;
+  item.notes = el('notesInput').value;
+  item.privacyStatus = el('privacySelect').value;
+  item.categoryId = el('categorySelect').value;
+  item.madeForKids = el('kidsToggle').checked;
+}
+
+function loadItemIntoForm(item) {
+  if (!item) {
+    el('titleInput').value = '';
+    el('descInput').value = '';
+    el('topicInput').value = '';
+    el('notesInput').value = '';
+    state.hashtags = ['#Shorts', '#Viral', '#Trending'];
+    state.tags = ['shorts', 'viral', 'trending'];
+    state.titleSuggestions = [];
+    renderSuggestions();
+    renderHashtags();
+    updateCountersAndPreview();
+    return;
+  }
+
+  el('titleInput').value = item.title || '';
+  el('descInput').value = item.description || '';
+  el('topicInput').value = item.topic || '';
+  el('notesInput').value = item.notes || '';
+  if (item.niche && el('nicheSelect').querySelector(`option[value="${item.niche}"]`)) {
+    el('nicheSelect').value = item.niche;
+  }
+  state.tone = item.tone || 'hype';
+  document.querySelectorAll('#tonePills .pill').forEach((p) => {
+    p.classList.toggle('active', p.dataset.tone === state.tone);
+  });
+  el('privacySelect').value = item.privacyStatus || 'public';
+  el('categorySelect').value = item.categoryId || '24';
+  el('kidsToggle').checked = Boolean(item.madeForKids);
+
+  state.hashtags = Array.isArray(item.hashtags) && item.hashtags.length ? [...item.hashtags] : ['#Shorts', '#Viral', '#Trending'];
+  state.tags = Array.isArray(item.tags) ? [...item.tags] : [];
+  state.titleSuggestions = Array.isArray(item.titleSuggestions) ? [...item.titleSuggestions] : [];
+
+  // Update phone preview
+  const videoEl = el('videoPreview');
+  if (videoEl.src !== item.videoUrl) {
+    videoEl.src = item.videoUrl;
+  }
+  updateVideoMetaStrip(item);
+  renderSuggestions();
+  renderHashtags();
+  updateCountersAndPreview();
+
+  // Show item's latest result/error card if any
+  if (item.status === 'published' && item.videoRecord) {
+    renderPublishResult({ simulated: false, video: item.videoRecord });
+  } else if (item.status === 'simulated' && item.videoRecord) {
+    renderPublishResult({ simulated: true, video: item.videoRecord });
+  } else if (item.status === 'failed' && item.error) {
+    showPublishError(item.error);
+  } else {
+    el('resultCard').classList.add('hidden');
+  }
+}
+
+function updateVideoMetaStrip(item) {
+  el('metaName').textContent = item.file.name;
+  el('metaSize').textContent = formatBytes(item.file.size);
+
+  if (item.width && item.height) {
+    const isVertical = item.height >= item.width;
+    const resChip = el('metaResolution');
+    resChip.textContent = `${item.width}×${item.height}${isVertical ? ' (9:16 ✓)' : ' (Horizontal)'}`;
+    resChip.className = `meta-chip ${isVertical ? 'good' : 'warn'}`;
+
+    const durChip = el('metaDuration');
+    durChip.textContent = formatDuration(item.duration);
+    durChip.className = `meta-chip ${item.duration <= 180 ? 'good' : 'warn'}`;
+
+    const warnings = [];
+    if (!isVertical) {
+      warnings.push('This video is horizontal. YouTube Shorts perform best in vertical 9:16 aspect ratio.');
+    }
+    if (item.duration > 180) {
+      warnings.push('Videos longer than 3 minutes may not be classified as a YouTube Short.');
+    }
+    const warnBanner = el('videoWarning');
+    if (warnings.length) {
+      warnBanner.textContent = warnings.join(' ');
+      warnBanner.classList.remove('hidden');
+    } else {
+      warnBanner.classList.add('hidden');
+    }
+  } else {
+    el('metaResolution').textContent = 'Analyzing…';
+    el('metaResolution').className = 'meta-chip';
+    el('metaDuration').textContent = '—';
+    el('metaDuration').className = 'meta-chip';
+    el('videoWarning').classList.add('hidden');
+  }
 }
 
 // ---------- Live Preview & Counters ----------
@@ -98,6 +232,7 @@ function renderHashtags() {
     removeBtn.textContent = '×';
     removeBtn.addEventListener('click', () => {
       state.hashtags.splice(idx, 1);
+      saveActiveItemFromForm();
       renderHashtags();
       updateCountersAndPreview();
     });
@@ -129,16 +264,151 @@ function renderSuggestions() {
     btn.textContent = title;
     btn.addEventListener('click', () => {
       el('titleInput').value = title;
+      saveActiveItemFromForm();
       renderSuggestions();
       updateCountersAndPreview();
+      renderQueue();
     });
     list.appendChild(btn);
   });
 }
 
-// ---------- Keyframe Extraction for Gemini Vision ----------
+// ---------- Queue Rendering ----------
 
-function extractVideoFrames(videoEl, count = 3) {
+function statusLabel(item) {
+  switch (item.status) {
+    case 'generating': return 'Generating…';
+    case 'ready': return 'Ready';
+    case 'queued': return 'Queued';
+    case 'uploading': return `${item.progress || 0}%`;
+    case 'published': return 'Published';
+    case 'simulated': return 'Simulated';
+    case 'failed': return 'Failed';
+    default: return 'Draft';
+  }
+}
+
+function getPendingItems() {
+  return state.queue.filter((item) => item.status !== 'published' && item.status !== 'simulated');
+}
+
+function renderQueue() {
+  const hasVideos = state.queue.length > 0;
+  const hasMultiple = state.queue.length > 1;
+  const pendingCount = getPendingItems().length;
+
+  el('dropzone').classList.toggle('hidden', hasVideos);
+  el('previewWrapper').classList.toggle('hidden', !hasVideos);
+  el('addMoreVideosBtn').classList.toggle('hidden', !hasVideos);
+  el('clearQueueBtn').classList.toggle('hidden', !hasVideos);
+  el('queueCard').classList.toggle('hidden', !hasVideos);
+  el('queuePublishBar').classList.toggle('hidden', !hasMultiple);
+
+  const publishedCount = state.queue.filter((i) => i.status === 'published' || i.status === 'simulated').length;
+  el('queueSummary').textContent = `${state.queue.length} video${state.queue.length === 1 ? '' : 's'} • ${publishedCount} done`;
+
+  // Update batch buttons
+  const genAllBtn = el('generateAllBtn');
+  genAllBtn.disabled = state.isBatchGenerating || state.isQueuePublishing || pendingCount === 0;
+  if (!state.isBatchGenerating) {
+    el('generateAllText').textContent = pendingCount > 1 ? `Auto-Generate All (${pendingCount})` : 'Auto-Generate All';
+  }
+
+  const pubQueueBtn = el('publishQueueBtn');
+  const simQueueBtn = el('simulateQueueBtn');
+  const stopBtn = el('stopQueueBtn');
+
+  stopBtn.classList.toggle('hidden', !state.isQueuePublishing);
+  pubQueueBtn.disabled = state.isQueuePublishing || state.isPublishing || pendingCount === 0;
+  simQueueBtn.disabled = state.isQueuePublishing || state.isPublishing || pendingCount === 0;
+  simQueueBtn.classList.toggle('hidden', state.status.youtubeConnected || !hasMultiple);
+
+  if (state.status.youtubeConnected) {
+    el('publishQueueBtnText').textContent = `Publish Queue (${pendingCount})`;
+    el('publishBtnText').textContent = hasMultiple
+      ? `Publish Selected Short`
+      : `Publish Short to ${state.status.channel?.title || 'YouTube'}`;
+  } else {
+    el('publishQueueBtnText').textContent = `Connect & Publish Queue (${pendingCount})`;
+    el('publishBtnText').textContent = hasMultiple ? 'Connect & Publish Selected' : 'Connect YouTube & Publish';
+  }
+
+  const list = el('queueList');
+  list.innerHTML = '';
+
+  state.queue.forEach((item, idx) => {
+    const row = document.createElement('div');
+    row.className = `queue-item${item.id === state.activeId ? ' active' : ''}`;
+    row.addEventListener('click', () => {
+      if (item.id === state.activeId) return;
+      saveActiveItemFromForm();
+      state.activeId = item.id;
+      loadItemIntoForm(item);
+      renderQueue();
+    });
+
+    const displayTitle = (item.title || '').trim() || item.file.name;
+    const progressBar = item.status === 'uploading'
+      ? `<div class="queue-mini-progress"><div style="width:${item.progress || 0}%"></div></div>`
+      : '';
+
+    row.innerHTML = `
+      <div class="queue-index">${idx + 1}</div>
+      <div class="queue-body">
+        <div class="queue-title-line" title="${escapeHtml(displayTitle)}">${escapeHtml(displayTitle)}</div>
+        <div class="queue-sub-line">
+          <span>${escapeHtml(item.duration ? formatDuration(item.duration) : '—')}</span>
+          <span>•</span>
+          <span>${escapeHtml(formatBytes(item.file.size))}</span>
+        </div>
+        ${progressBar}
+      </div>
+      <span class="queue-status ${escapeHtml(item.status)}">${escapeHtml(statusLabel(item))}</span>
+      <button type="button" class="queue-remove" aria-label="Remove video" ${item.status === 'uploading' ? 'disabled' : ''}>×</button>
+    `;
+
+    row.querySelector('.queue-remove').addEventListener('click', (e) => {
+      e.stopPropagation();
+      removeQueueItem(item.id);
+    });
+
+    list.appendChild(row);
+  });
+}
+
+function removeQueueItem(id) {
+  const idx = state.queue.findIndex((i) => i.id === id);
+  if (idx === -1) return;
+  const [removed] = state.queue.splice(idx, 1);
+  if (removed?.videoUrl) URL.revokeObjectURL(removed.videoUrl);
+
+  if (state.activeId === id) {
+    const next = state.queue[idx] || state.queue[idx - 1] || null;
+    state.activeId = next ? next.id : null;
+    loadItemIntoForm(next);
+  }
+  renderQueue();
+}
+
+function clearQueue() {
+  if (state.isQueuePublishing) {
+    return toast('Stop the active upload queue before clearing.', 'info');
+  }
+  state.queue.forEach((item) => {
+    if (item.videoUrl) URL.revokeObjectURL(item.videoUrl);
+  });
+  state.queue = [];
+  state.activeId = null;
+  el('videoPreview').removeAttribute('src');
+  el('resultCard').classList.add('hidden');
+  el('progressWrap').classList.add('hidden');
+  loadItemIntoForm(null);
+  renderQueue();
+}
+
+// ---------- Offscreen Video Metadata & Keyframe Extraction ----------
+
+function extractFramesFromVideoEl(videoEl, count = 3) {
   return new Promise((resolve) => {
     const duration = videoEl.duration;
     if (!duration || !Number.isFinite(duration) || videoEl.videoWidth === 0) {
@@ -157,27 +427,30 @@ function extractVideoFrames(videoEl, count = 3) {
       : [0.15, 0.5, 0.82].map((r) => Math.max(0.05, Math.min(duration - 0.1, duration * r)));
 
     const frames = [];
-    const originalTime = videoEl.currentTime;
     let index = 0;
 
     const captureNext = () => {
       if (index >= timestamps.length) {
-        videoEl.currentTime = originalTime;
         return resolve(frames);
       }
 
-      const onSeeked = () => {
+      const timer = setTimeout(() => {
+        index += 1;
+        captureNext();
+      }, 1500);
+
+      videoEl.addEventListener('seeked', () => {
+        clearTimeout(timer);
         try {
           ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
           frames.push(canvas.toDataURL('image/jpeg', 0.72));
         } catch {
-          // Ignore canvas taint/decode failures
+          // ignore decode/taint failures
         }
         index += 1;
         captureNext();
-      };
+      }, { once: true });
 
-      videoEl.addEventListener('seeked', onSeeked, { once: true });
       videoEl.currentTime = timestamps[index];
     };
 
@@ -185,124 +458,222 @@ function extractVideoFrames(videoEl, count = 3) {
   });
 }
 
-// ---------- Video Selection ----------
+function probeVideoItem(item) {
+  if (item._probePromise) return item._probePromise;
 
-function handleVideoFile(file) {
-  if (!file || !file.type.startsWith('video/')) {
-    return toast('Please choose a valid video file (MP4, MOV, or WebM).', 'error');
-  }
-  if (file.size > 256 * 1024 * 1024) {
-    return toast('Video exceeds the 256 MB upload limit.', 'error');
-  }
+  item._probePromise = new Promise((resolve) => {
+    const v = document.createElement('video');
+    v.preload = 'metadata';
+    v.muted = true;
+    v.playsInline = true;
+    v.src = item.videoUrl;
 
-  if (state.videoUrl) {
-    URL.revokeObjectURL(state.videoUrl);
-  }
+    const done = () => {
+      v.removeAttribute('src');
+      v.load();
+      resolve(item);
+    };
 
-  state.file = file;
-  state.frames = [];
-  state.videoUrl = URL.createObjectURL(file);
+    const failTimer = setTimeout(done, 8000);
 
-  const videoEl = el('videoPreview');
-  videoEl.src = state.videoUrl;
-  el('dropzone').classList.add('hidden');
-  el('previewWrapper').classList.remove('hidden');
-  el('replaceVideoBtn').classList.remove('hidden');
-  el('resultCard').classList.add('hidden');
+    v.onloadedmetadata = async () => {
+      item.width = v.videoWidth;
+      item.height = v.videoHeight;
+      item.duration = v.duration;
 
-  el('metaName').textContent = file.name;
-  el('metaSize').textContent = formatBytes(file.size);
+      if (item.id === state.activeId) {
+        updateVideoMetaStrip(item);
+      }
+      renderQueue();
 
-  videoEl.onloadedmetadata = async () => {
-    state.width = videoEl.videoWidth;
-    state.height = videoEl.videoHeight;
-    state.duration = videoEl.duration;
+      if (state.status.geminiConfigured) {
+        item.frames = await extractFramesFromVideoEl(v, 3);
+      }
+      clearTimeout(failTimer);
+      done();
+    };
 
-    const isVertical = state.height >= state.width;
-    const resChip = el('metaResolution');
-    resChip.textContent = `${state.width}×${state.height}${isVertical ? ' (9:16 ✓)' : ' (Horizontal)'}`;
-    resChip.className = `meta-chip ${isVertical ? 'good' : 'warn'}`;
+    v.onerror = () => {
+      clearTimeout(failTimer);
+      done();
+    };
+  });
 
-    const durChip = el('metaDuration');
-    durChip.textContent = formatDuration(state.duration);
-    durChip.className = `meta-chip ${state.duration <= 180 ? 'good' : 'warn'}`;
-
-    const warnings = [];
-    if (!isVertical) {
-      warnings.push('This video is horizontal. YouTube Shorts perform best in vertical 9:16 aspect ratio.');
-    }
-    if (state.duration > 180) {
-      warnings.push('Videos longer than 3 minutes may not be classified as a YouTube Short.');
-    }
-    const warnBanner = el('videoWarning');
-    if (warnings.length) {
-      warnBanner.textContent = warnings.join(' ');
-      warnBanner.classList.remove('hidden');
-    } else {
-      warnBanner.classList.add('hidden');
-    }
-
-    if (state.status.geminiConfigured) {
-      state.frames = await extractVideoFrames(videoEl, 3);
-    }
-
-    if (el('autoGenToggle').checked) {
-      generateMetadata();
-    }
-  };
+  return item._probePromise;
 }
 
-// ---------- AI Metadata Generation ----------
+// ---------- Adding Files ----------
 
-async function generateMetadata() {
-  if (state.isGenerating) return;
-  state.isGenerating = true;
+async function handleVideoFiles(fileList) {
+  const files = [...fileList];
+  if (!files.length) return;
 
-  const btn = el('generateBtn');
-  const originalHtml = btn.innerHTML;
-  btn.disabled = true;
-  btn.innerHTML = `<svg class="spin" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-6.219-8.56"></path></svg><span>Generating…</span>`;
+  saveActiveItemFromForm();
 
-  try {
-    const resp = await fetch('/api/generate-metadata', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        filename: state.file?.name || '',
-        topic: el('topicInput').value.trim(),
-        niche: el('nicheSelect').value,
-        tone: state.tone,
-        notes: el('notesInput').value.trim(),
-        duration: state.duration,
-        width: state.width,
-        height: state.height,
-        frames: state.frames
-      })
-    });
-
-    const data = await resp.json();
-    if (!resp.ok) throw new Error(data.error || 'Generation failed');
-
-    state.titleSuggestions = Array.isArray(data.titles) ? data.titles : [data.title];
-    el('titleInput').value = data.title || '';
-    el('descInput').value = data.description || '';
-    state.hashtags = Array.isArray(data.hashtags) ? data.hashtags : ['#Shorts'];
-    state.tags = Array.isArray(data.tags) ? data.tags : [];
-
-    if (data.categoryId) {
-      el('categorySelect').value = data.categoryId;
+  const added = [];
+  for (const file of files) {
+    if (!file.type || !file.type.startsWith('video/')) {
+      toast(`Skipped "${file.name}" (not a video file).`, 'error');
+      continue;
+    }
+    if (file.size > 256 * 1024 * 1024) {
+      toast(`Skipped "${file.name}" (exceeds 256 MB limit).`, 'error');
+      continue;
     }
 
-    renderSuggestions();
-    renderHashtags();
-    updateCountersAndPreview();
+    const item = {
+      id: uid(),
+      file,
+      videoUrl: URL.createObjectURL(file),
+      duration: 0,
+      width: 0,
+      height: 0,
+      frames: [],
+      niche: el('nicheSelect').value || 'general',
+      tone: state.tone,
+      topic: files.length === 1 ? el('topicInput').value.trim() : '',
+      notes: files.length === 1 ? el('notesInput').value.trim() : '',
+      title: '',
+      description: '',
+      hashtags: ['#Shorts', '#Viral', '#Trending'],
+      tags: ['shorts', 'viral', 'trending'],
+      titleSuggestions: [],
+      privacyStatus: el('privacySelect').value || 'public',
+      categoryId: el('categorySelect').value || '24',
+      madeForKids: el('kidsToggle').checked,
+      status: 'draft',
+      progress: 0,
+      error: '',
+      videoRecord: null
+    };
 
+    state.queue.push(item);
+    added.push(item);
+  }
+
+  if (!added.length) return;
+
+  if (!state.activeId) {
+    state.activeId = added[0].id;
+    loadItemIntoForm(added[0]);
+  }
+  renderQueue();
+
+  // Probe dimensions, duration & frames in parallel/sequence
+  for (const item of added) {
+    await probeVideoItem(item);
+  }
+
+  if (added.length > 1) {
+    toast(`Added ${added.length} videos to the upload queue!`, 'success');
+  }
+
+  if (el('autoGenToggle').checked) {
+    if (added.length === 1) {
+      generateMetadataForItem(added[0]);
+    } else {
+      generateAllMetadata(added);
+    }
+  }
+}
+
+// ---------- AI Metadata Generation (Single & Batch) ----------
+
+async function generateMetadataForItem(item, { silent = false } = {}) {
+  if (!item) return;
+
+  // Ensure frames/metadata are extracted first
+  await probeVideoItem(item);
+
+  item.status = 'generating';
+  item.error = '';
+  renderQueue();
+
+  const resp = await fetch('/api/generate-metadata', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      filename: item.file.name,
+      topic: item.topic || '',
+      niche: item.niche || el('nicheSelect').value || 'general',
+      tone: item.tone || state.tone,
+      notes: item.notes || '',
+      duration: item.duration,
+      width: item.width,
+      height: item.height,
+      frames: item.frames
+    })
+  });
+
+  const data = await resp.json();
+  if (!resp.ok) {
+    item.status = 'draft';
+    renderQueue();
+    throw new Error(data.error || 'Generation failed');
+  }
+
+  item.titleSuggestions = Array.isArray(data.titles) ? data.titles : [data.title];
+  item.title = data.title || '';
+  item.description = data.description || '';
+  item.hashtags = Array.isArray(data.hashtags) ? data.hashtags : ['#Shorts'];
+  item.tags = Array.isArray(data.tags) ? data.tags : [];
+  if (data.categoryId) item.categoryId = data.categoryId;
+  item.status = 'ready';
+
+  if (item.id === state.activeId) {
+    loadItemIntoForm(item);
+  }
+  renderQueue();
+
+  if (!silent) {
     if (data.warning) {
       toast(data.warning, 'error');
     } else if (data.source === 'gemini') {
       toast(`Generated viral metadata with ${data.model}!`, 'success');
     } else {
       toast('Generated viral title, description & hashtags!', 'success');
+    }
+  }
+}
+
+async function generateSelectedMetadata() {
+  if (state.isGenerating || state.isBatchGenerating) return;
+  const active = getActiveItem();
+
+  state.isGenerating = true;
+  const btn = el('generateBtn');
+  const originalHtml = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = `<svg class="spin" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-6.219-8.56"></path></svg><span>Generating…</span>`;
+
+  try {
+    if (active) {
+      saveActiveItemFromForm();
+      await generateMetadataForItem(active);
+    } else {
+      const resp = await fetch('/api/generate-metadata', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          filename: '',
+          topic: el('topicInput').value.trim(),
+          niche: el('nicheSelect').value,
+          tone: state.tone,
+          notes: el('notesInput').value.trim()
+        })
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'Generation failed');
+      state.titleSuggestions = Array.isArray(data.titles) ? data.titles : [data.title];
+      el('titleInput').value = data.title || '';
+      el('descInput').value = data.description || '';
+      state.hashtags = Array.isArray(data.hashtags) ? data.hashtags : ['#Shorts'];
+      state.tags = Array.isArray(data.tags) ? data.tags : [];
+      if (data.categoryId) el('categorySelect').value = data.categoryId;
+      renderSuggestions();
+      renderHashtags();
+      updateCountersAndPreview();
+      toast(data.source === 'gemini' ? `Generated with ${data.model}!` : 'Generated viral metadata!', 'success');
     }
   } catch (err) {
     toast(err.message || 'Could not generate metadata.', 'error');
@@ -313,9 +684,46 @@ async function generateMetadata() {
   }
 }
 
-// ---------- One-Click Publish (Direct Resumable Upload for Vercel + Local) ----------
+async function generateAllMetadata(targetItems = null) {
+  if (state.isBatchGenerating || state.isQueuePublishing) return;
+  saveActiveItemFromForm();
 
-const BROWSER_HISTORY_KEY = 'shortdrop_history_v1';
+  const items = (targetItems || getPendingItems()).filter(
+    (i) => i.status !== 'published' && i.status !== 'simulated'
+  );
+  if (!items.length) return toast('No draft videos left to generate.', 'info');
+
+  state.isBatchGenerating = true;
+  el('generateAllBtn').disabled = true;
+  el('generateBtn').disabled = true;
+
+  let doneCount = 0;
+  let failCount = 0;
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    el('generateAllText').textContent = `Generating ${i + 1}/${items.length}…`;
+    try {
+      await generateMetadataForItem(item, { silent: true });
+      doneCount += 1;
+    } catch (err) {
+      failCount += 1;
+      console.warn(`Generation failed for ${item.file.name}:`, err.message);
+    }
+  }
+
+  state.isBatchGenerating = false;
+  el('generateBtn').disabled = false;
+  renderQueue();
+
+  if (failCount) {
+    toast(`Generated metadata for ${doneCount} videos (${failCount} failed).`, 'error');
+  } else {
+    toast(`Auto-generated titles, descriptions & hashtags for all ${doneCount} Shorts!`, 'success');
+  }
+}
+
+// ---------- History Helpers ----------
 
 function readBrowserHistory() {
   try {
@@ -357,15 +765,195 @@ function renderPublishResult(data) {
   }
 }
 
-async function publishShort({ simulate = false } = {}) {
-  if (state.isPublishing) return;
+function showPublishError(message) {
+  const card = el('resultCard');
+  card.classList.remove('hidden', 'simulated');
+  card.classList.add('error');
+  card.innerHTML = `
+    <div>
+      <strong>Publish failed</strong>
+      <span>${escapeHtml(message)}</span>
+    </div>
+  `;
+}
 
-  if (!state.file) {
-    return toast('Upload a video Short first!', 'error');
-  }
+// ---------- Single & Queue Publishing ----------
 
-  const title = el('titleInput').value.trim();
-  if (!title) {
+function publishSingleItem(item, { simulate = false, labelPrefix = '' } = {}) {
+  return new Promise(async (resolve) => {
+    const title = (item.title || '').trim();
+    if (!title) {
+      item.status = 'failed';
+      item.error = 'Missing title. Click Auto-Generate first.';
+      renderQueue();
+      return resolve({ ok: false, error: item.error });
+    }
+
+    item.status = 'uploading';
+    item.progress = 5;
+    item.error = '';
+    renderQueue();
+
+    el('progressWrap').classList.remove('hidden');
+    el('progressBar').style.width = '5%';
+    el('progressPct').textContent = '5%';
+    el('progressLabel').textContent = simulate
+      ? `${labelPrefix}Running test publish…`
+      : `${labelPrefix}Preparing YouTube upload…`;
+
+    try {
+      const initResp = await fetch('/api/publish/init', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title,
+          description: (item.description || '').trim(),
+          hashtags: item.hashtags || ['#Shorts'],
+          tags: item.tags || [],
+          privacyStatus: item.privacyStatus || 'public',
+          categoryId: item.categoryId || '24',
+          madeForKids: Boolean(item.madeForKids),
+          contentType: item.file.type || 'video/mp4',
+          fileSize: item.file.size,
+          filename: item.file.name,
+          simulate
+        })
+      });
+
+      const initData = await initResp.json().catch(() => ({}));
+      if (!initResp.ok || !initData.ok) {
+        const errMsg = initData.error || 'Could not start YouTube upload.';
+        item.status = 'failed';
+        item.progress = 0;
+        item.error = errMsg;
+        renderQueue();
+        if (item.id === state.activeId) showPublishError(errMsg);
+        return resolve({
+          ok: false,
+          error: errMsg,
+          code: initData.code,
+          reason: initData.reason
+        });
+      }
+
+      if (initData.simulated) {
+        if (state.status.storageMode === 'browser') {
+          saveBrowserHistory([initData.video, ...readBrowserHistory()]);
+        }
+        item.status = 'simulated';
+        item.progress = 100;
+        item.videoRecord = initData.video;
+        el('progressBar').style.width = '100%';
+        el('progressPct').textContent = '100%';
+        el('progressLabel').textContent = `${labelPrefix}Test publish complete!`;
+        if (item.id === state.activeId) renderPublishResult(initData);
+        renderQueue();
+        loadHistory();
+        return resolve({ ok: true, simulated: true, video: initData.video });
+      }
+
+      el('progressLabel').textContent = `${labelPrefix}Uploading directly to YouTube…`;
+      const xhr = new XMLHttpRequest();
+      xhr.open('PUT', initData.uploadUrl);
+      xhr.setRequestHeader('Content-Type', item.file.type || 'video/mp4');
+
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable) {
+          const pct = Math.min(98, Math.round((e.loaded / e.total) * 98));
+          item.progress = pct;
+          el('progressBar').style.width = `${pct}%`;
+          el('progressPct').textContent = `${pct}%`;
+          renderQueue();
+        }
+      };
+
+      xhr.onload = async () => {
+        let ytData = {};
+        try {
+          ytData = JSON.parse(xhr.responseText || '{}');
+        } catch {
+          // ignore
+        }
+
+        if (xhr.status >= 200 && xhr.status < 300 && ytData.id) {
+          const videoRecord = {
+            id: `sh_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            createdAt: new Date().toISOString(),
+            videoId: ytData.id,
+            url: `https://www.youtube.com/shorts/${ytData.id}`,
+            title: initData.metadata.title,
+            description: initData.metadata.description,
+            hashtags: initData.metadata.hashtags,
+            privacyStatus: initData.metadata.privacyStatus,
+            filename: initData.metadata.filename,
+            fileSize: initData.metadata.fileSize,
+            simulated: false,
+            channelTitle: initData.metadata.channelTitle
+          };
+
+          if (state.status.storageMode === 'browser') {
+            saveBrowserHistory([videoRecord, ...readBrowserHistory()]);
+          } else {
+            await fetch('/api/history', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(videoRecord)
+            }).catch(() => {});
+          }
+
+          item.status = 'published';
+          item.progress = 100;
+          item.videoRecord = videoRecord;
+          el('progressBar').style.width = '100%';
+          el('progressPct').textContent = '100%';
+          el('progressLabel').textContent = `${labelPrefix}Published to YouTube!`;
+          if (item.id === state.activeId) {
+            renderPublishResult({ simulated: false, video: videoRecord });
+          }
+          renderQueue();
+          loadHistory();
+          resolve({ ok: true, simulated: false, video: videoRecord });
+        } else {
+          const msg = ytData?.error?.message || `YouTube upload failed (${xhr.status}).`;
+          item.status = 'failed';
+          item.progress = 0;
+          item.error = msg;
+          renderQueue();
+          if (item.id === state.activeId) showPublishError(msg);
+          resolve({ ok: false, error: msg });
+        }
+      };
+
+      xhr.onerror = () => {
+        const msg = 'Network/CORS error uploading to YouTube.';
+        item.status = 'failed';
+        item.progress = 0;
+        item.error = msg;
+        renderQueue();
+        if (item.id === state.activeId) showPublishError(msg);
+        resolve({ ok: false, error: msg });
+      };
+
+      xhr.send(item.file);
+    } catch (err) {
+      const msg = err.message || 'Network error while preparing upload.';
+      item.status = 'failed';
+      item.progress = 0;
+      item.error = msg;
+      renderQueue();
+      if (item.id === state.activeId) showPublishError(msg);
+      resolve({ ok: false, error: msg });
+    }
+  });
+}
+
+async function publishSelected({ simulate = false } = {}) {
+  if (state.isPublishing || state.isQueuePublishing) return;
+  const item = getActiveItem();
+  if (!item) return toast('Upload a video Short first!', 'error');
+
+  saveActiveItemFromForm();
+  if (!(item.title || '').trim()) {
     el('titleInput').focus();
     return toast('Add a title or click Auto-Generate first.', 'error');
   }
@@ -379,158 +967,122 @@ async function publishShort({ simulate = false } = {}) {
   el('publishBtn').disabled = true;
   el('simulateBtn').disabled = true;
   el('resultCard').classList.add('hidden');
-  el('progressWrap').classList.remove('hidden');
-  el('progressBar').style.width = '5%';
-  el('progressPct').textContent = '5%';
-  el('progressLabel').textContent = simulate ? 'Running test publish…' : 'Preparing YouTube upload session…';
 
-  const resetUi = () => {
-    state.isPublishing = false;
-    el('publishBtn').disabled = false;
-    el('simulateBtn').disabled = false;
-  };
+  const res = await publishSingleItem(item, { simulate });
 
-  function showPublishError(message) {
-    const card = el('resultCard');
-    card.classList.remove('hidden', 'simulated');
-    card.classList.add('error');
-    card.innerHTML = `
-      <div>
-        <strong>Publish failed</strong>
-        <span>${escapeHtml(message)}</span>
-      </div>
-    `;
-  }
+  state.isPublishing = false;
+  el('publishBtn').disabled = false;
+  el('simulateBtn').disabled = false;
 
-  try {
-    const initResp = await fetch('/api/publish/init', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        title,
-        description: el('descInput').value.trim(),
-        hashtags: state.hashtags,
-        tags: state.tags,
-        privacyStatus: el('privacySelect').value,
-        categoryId: el('categorySelect').value,
-        madeForKids: el('kidsToggle').checked,
-        contentType: state.file.type || 'video/mp4',
-        fileSize: state.file.size,
-        filename: state.file.name,
-        simulate
-      })
-    });
-
-    const initData = await initResp.json().catch(() => ({}));
-    if (!initResp.ok || !initData.ok) {
-      el('progressWrap').classList.add('hidden');
-      resetUi();
-      const errMsg = initData.error || 'Could not start YouTube upload.';
-      showPublishError(errMsg);
-      toast(errMsg, 'error');
-      if (initData.code === 'OAUTH_NOT_CONFIGURED' || initData.code === 'NOT_CONNECTED') {
-        openSettingsModal();
-      }
-      return;
-    }
-
-    if (initData.simulated) {
-      if (state.status.storageMode === 'browser') {
-        saveBrowserHistory([initData.video, ...readBrowserHistory()]);
-      }
-      el('progressBar').style.width = '100%';
-      el('progressPct').textContent = '100%';
-      el('progressLabel').textContent = 'Test publish complete!';
-      renderPublishResult(initData);
-      toast(initData.message || 'Done!', 'success');
-      resetUi();
-      loadHistory();
-      return;
-    }
-
-    // Direct browser-to-YouTube resumable PUT upload (bypasses Vercel's 4.5 MB limit!)
-    el('progressLabel').textContent = 'Uploading directly to YouTube…';
-    const xhr = new XMLHttpRequest();
-    xhr.open('PUT', initData.uploadUrl);
-    xhr.setRequestHeader('Content-Type', state.file.type || 'video/mp4');
-
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable) {
-        const pct = Math.min(98, Math.round((e.loaded / e.total) * 98));
-        el('progressBar').style.width = `${pct}%`;
-        el('progressPct').textContent = `${pct}%`;
-      }
-    };
-
-    xhr.onload = async () => {
-      resetUi();
-      let ytData = {};
-      try {
-        ytData = JSON.parse(xhr.responseText || '{}');
-      } catch {
-        // ignore
-      }
-
-      if (xhr.status >= 200 && xhr.status < 300 && ytData.id) {
-        const videoRecord = {
-          id: `sh_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          createdAt: new Date().toISOString(),
-          videoId: ytData.id,
-          url: `https://www.youtube.com/shorts/${ytData.id}`,
-          title: initData.metadata.title,
-          description: initData.metadata.description,
-          hashtags: initData.metadata.hashtags,
-          privacyStatus: initData.metadata.privacyStatus,
-          filename: initData.metadata.filename,
-          fileSize: initData.metadata.fileSize,
-          simulated: false,
-          channelTitle: initData.metadata.channelTitle
-        };
-
-        if (state.status.storageMode === 'browser') {
-          saveBrowserHistory([videoRecord, ...readBrowserHistory()]);
-        } else {
-          await fetch('/api/history', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(videoRecord)
-          }).catch(() => {});
-        }
-
-        el('progressBar').style.width = '100%';
-        el('progressPct').textContent = '100%';
-        el('progressLabel').textContent = 'Published to YouTube!';
-        renderPublishResult({ simulated: false, video: videoRecord });
-        toast('Short published directly to your YouTube channel!', 'success');
-        loadHistory();
-      } else {
-        el('progressWrap').classList.add('hidden');
-        const msg = ytData?.error?.message || `YouTube upload failed (${xhr.status}).`;
-        toast(msg, 'error');
-      }
-    };
-
-    xhr.onerror = () => {
-      resetUi();
-      el('progressWrap').classList.add('hidden');
-      toast('Network/CORS error uploading to YouTube. Check your connection and try again.', 'error');
-    };
-
-    xhr.send(state.file);
-  } catch (err) {
-    resetUi();
+  if (res.ok) {
+    toast(res.simulated ? 'Test publish saved locally!' : 'Short published directly to your YouTube channel!', 'success');
+  } else {
     el('progressWrap').classList.add('hidden');
-    toast(err.message || 'Network error while preparing upload.', 'error');
+    toast(res.error || 'Publish failed.', 'error');
+    if (res.code === 'OAUTH_NOT_CONFIGURED' || res.code === 'NOT_CONNECTED') {
+      openSettingsModal();
+    }
   }
 }
 
-function escapeHtml(str) {
-  return String(str || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+async function publishQueue({ simulate = false } = {}) {
+  if (state.isQueuePublishing || state.isPublishing) return;
+  saveActiveItemFromForm();
+
+  const pending = getPendingItems();
+  if (!pending.length) {
+    return toast('All queued Shorts have already been published!', 'info');
+  }
+
+  if (!simulate && !state.status.youtubeConnected) {
+    openSettingsModal();
+    return toast('Connect your YouTube channel first to publish the queue.', 'info');
+  }
+
+  // Mark pending items as queued
+  pending.forEach((item) => {
+    item.status = 'queued';
+    item.error = '';
+  });
+
+  state.isQueuePublishing = true;
+  state.stopQueueRequested = false;
+  el('publishBtn').disabled = true;
+  el('simulateBtn').disabled = true;
+  renderQueue();
+
+  const delaySec = Number(el('queueDelaySelect').value || 0);
+  let successCount = 0;
+  let failCount = 0;
+  let limitHit = false;
+
+  for (let i = 0; i < pending.length; i++) {
+    if (state.stopQueueRequested) {
+      pending.slice(i).forEach((rest) => {
+        if (rest.status === 'queued') rest.status = rest.title ? 'ready' : 'draft';
+      });
+      toast('Queue paused by user.', 'info');
+      break;
+    }
+
+    const item = pending[i];
+    const prefix = `[${i + 1}/${pending.length}] `;
+
+    // Switch preview smoothly to the active uploading video
+    state.activeId = item.id;
+    loadItemIntoForm(item);
+    renderQueue();
+
+    // Auto-generate metadata if this queued item has no title yet
+    if (!(item.title || '').trim()) {
+      el('progressWrap').classList.remove('hidden');
+      el('progressLabel').textContent = `${prefix}Auto-generating viral title…`;
+      try {
+        await generateMetadataForItem(item, { silent: true });
+      } catch {
+        // fallback handled by publishSingleItem missing title check
+      }
+    }
+
+    const res = await publishSingleItem(item, { simulate, labelPrefix: prefix });
+    if (res.ok) {
+      successCount += 1;
+    } else {
+      failCount += 1;
+      if (res.reason === 'uploadLimitExceeded' || /daily upload limit/i.test(res.error || '')) {
+        limitHit = true;
+        pending.slice(i + 1).forEach((rest) => {
+          if (rest.status === 'queued') rest.status = rest.title ? 'ready' : 'draft';
+        });
+        toast('Paused queue: YouTube daily upload limit reached for this channel.', 'error');
+        break;
+      }
+    }
+
+    // Gap between uploads to avoid bursting API limits
+    if (i < pending.length - 1 && delaySec > 0 && !state.stopQueueRequested) {
+      for (let s = delaySec; s > 0; s--) {
+        if (state.stopQueueRequested) break;
+        el('progressLabel').textContent = `Waiting ${s}s before next upload (${i + 2}/${pending.length})…`;
+        await sleep(1000);
+      }
+    }
+  }
+
+  state.isQueuePublishing = false;
+  state.stopQueueRequested = false;
+  el('publishBtn').disabled = false;
+  el('simulateBtn').disabled = false;
+  renderQueue();
+
+  if (!limitHit) {
+    const label = simulate ? 'simulated' : 'published';
+    if (failCount === 0) {
+      toast(`Queue complete! ${successCount} Short${successCount === 1 ? '' : 's'} ${label}.`, 'success');
+    } else {
+      toast(`Queue finished: ${successCount} ${label}, ${failCount} failed.`, 'error');
+    }
+  }
 }
 
 // ---------- Status & Settings ----------
@@ -541,7 +1093,6 @@ async function loadStatus() {
     const data = await resp.json();
     state.status = data;
 
-    // Populate niches once
     const nicheSelect = el('nicheSelect');
     if (nicheSelect.options.length === 0 && Array.isArray(data.niches)) {
       data.niches.forEach((n) => {
@@ -552,7 +1103,6 @@ async function loadStatus() {
       });
     }
 
-    // Channel status in header & preview
     const dot = el('statusDot');
     const label = el('channelLabel');
     const previewHandle = el('previewHandle');
@@ -567,25 +1117,21 @@ async function loadStatus() {
       } else {
         previewAvatar.textContent = (data.channel.title || 'Y').charAt(0).toUpperCase();
       }
-      el('publishBtnText').textContent = `Publish Short to ${data.channel.title}`;
       el('simulateBtn').classList.add('hidden');
-      el('publishNote').textContent = 'Ready for one-click live upload to your connected YouTube channel.';
+      el('publishNote').textContent = 'Ready for one-click single or queued live uploads to your connected YouTube channel.';
     } else if (data.youtubeConnected) {
       dot.classList.add('connected');
       label.textContent = 'YouTube Connected';
-      el('publishBtnText').textContent = 'Publish Short to YouTube';
       el('simulateBtn').classList.add('hidden');
     } else {
       dot.classList.remove('connected');
       label.textContent = 'Connect YouTube';
       previewHandle.textContent = '@yourchannel';
       previewAvatar.textContent = 'Y';
-      el('publishBtnText').textContent = 'Connect YouTube & Publish';
       el('simulateBtn').classList.remove('hidden');
-      el('publishNote').textContent = 'Connect your YouTube channel once in Settings for live publishing, or run a local test publish.';
+      el('publishNote').textContent = 'Connect your YouTube channel once in Settings for live publishing, or test the full queue locally.';
     }
 
-    // AI engine status
     const aiStatus = el('aiEngineStatus');
     if (data.geminiConfigured) {
       aiStatus.innerHTML = `Engine: <strong style="color:#4ade80">Gemini 3.5 Flash-Lite Vision AI</strong> <button type="button" class="inline-link" id="enableGeminiLink">Configure</button>`;
@@ -598,7 +1144,6 @@ async function loadStatus() {
     }
     el('enableGeminiLink')?.addEventListener('click', openSettingsModal);
 
-    // Settings modal state
     el('redirectUriText').textContent = data.googleRedirectUri || '';
     if (data.youtubeConnected) {
       el('ytStatusBadge').textContent = 'Connected';
@@ -625,7 +1170,9 @@ async function loadStatus() {
     if (data.geminiKeyHint) {
       el('geminiKeyInput').placeholder = `Saved: ${data.geminiKeyHint}`;
     }
-  } catch (err) {
+
+    renderQueue();
+  } catch {
     toast('Could not load server status.', 'error');
   }
 }
@@ -654,9 +1201,7 @@ async function saveSettings({ connectAfter = false } = {}) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
-    if (!resp.ok) {
-      return toast('Failed to save settings.', 'error');
-    }
+    if (!resp.ok) return toast('Failed to save settings.', 'error');
     el('googleClientIdInput').value = '';
     el('googleClientSecretInput').value = '';
     el('geminiKeyInput').value = '';
@@ -756,7 +1301,6 @@ document.querySelectorAll('.nav-tab').forEach((tab) => {
 });
 el('backToStudioBtn').addEventListener('click', () => switchTab('studio'));
 
-// Upload interactions
 const dropzone = el('dropzone');
 const videoInput = el('videoInput');
 
@@ -764,11 +1308,14 @@ dropzone.addEventListener('click', () => videoInput.click());
 dropzone.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' || e.key === ' ') videoInput.click();
 });
-el('replaceVideoBtn').addEventListener('click', () => videoInput.click());
+el('addMoreVideosBtn').addEventListener('click', () => videoInput.click());
+el('clearQueueBtn').addEventListener('click', clearQueue);
 
 videoInput.addEventListener('change', (e) => {
-  const file = e.target.files?.[0];
-  if (file) handleVideoFile(file);
+  if (e.target.files?.length) {
+    handleVideoFiles(e.target.files);
+    videoInput.value = '';
+  }
 });
 
 ['dragenter', 'dragover'].forEach((evt) => {
@@ -784,33 +1331,44 @@ videoInput.addEventListener('change', (e) => {
   });
 });
 dropzone.addEventListener('drop', (e) => {
-  const file = e.dataTransfer?.files?.[0];
-  if (file) handleVideoFile(file);
+  if (e.dataTransfer?.files?.length) {
+    handleVideoFiles(e.dataTransfer.files);
+  }
 });
 
-// Tone pills
+// Keep active queue item synced with every form edit
+el('titleInput').addEventListener('input', () => {
+  saveActiveItemFromForm();
+  updateCountersAndPreview();
+  renderSuggestions();
+  renderQueue();
+});
+el('descInput').addEventListener('input', () => {
+  saveActiveItemFromForm();
+  updateCountersAndPreview();
+});
+el('topicInput').addEventListener('input', saveActiveItemFromForm);
+el('notesInput').addEventListener('input', saveActiveItemFromForm);
+el('privacySelect').addEventListener('change', saveActiveItemFromForm);
+el('categorySelect').addEventListener('change', saveActiveItemFromForm);
+el('kidsToggle').addEventListener('change', saveActiveItemFromForm);
+
 document.querySelectorAll('#tonePills .pill').forEach((pill) => {
   pill.addEventListener('click', () => {
     document.querySelectorAll('#tonePills .pill').forEach((p) => p.classList.remove('active'));
     pill.classList.add('active');
     state.tone = pill.dataset.tone;
+    saveActiveItemFromForm();
   });
 });
 
-// Niche auto-syncs category
 el('nicheSelect').addEventListener('change', () => {
   const found = state.status.niches.find((n) => n.id === el('nicheSelect').value);
   if (found?.categoryId) {
     el('categorySelect').value = found.categoryId;
   }
+  saveActiveItemFromForm();
 });
-
-// Metadata inputs
-el('titleInput').addEventListener('input', () => {
-  updateCountersAndPreview();
-  renderSuggestions();
-});
-el('descInput').addEventListener('input', updateCountersAndPreview);
 
 el('hashtagInput').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' || e.key === ',') {
@@ -823,11 +1381,11 @@ el('hashtagInput').addEventListener('keydown', (e) => {
       }
     });
     el('hashtagInput').value = '';
+    saveActiveItemFromForm();
     renderHashtags();
   }
 });
 
-// Copy helpers
 document.querySelectorAll('[data-copy]').forEach((btn) => {
   btn.addEventListener('click', async () => {
     const key = btn.dataset.copy;
@@ -853,10 +1411,18 @@ el('copyRedirectBtn').addEventListener('click', async () => {
   }
 });
 
-// Buttons
-el('generateBtn').addEventListener('click', generateMetadata);
-el('publishBtn').addEventListener('click', () => publishShort({ simulate: false }));
-el('simulateBtn').addEventListener('click', () => publishShort({ simulate: true }));
+el('generateBtn').addEventListener('click', generateSelectedMetadata);
+el('generateAllBtn').addEventListener('click', () => generateAllMetadata());
+el('publishBtn').addEventListener('click', () => publishSelected({ simulate: false }));
+el('simulateBtn').addEventListener('click', () => publishSelected({ simulate: true }));
+el('publishQueueBtn').addEventListener('click', () => publishQueue({ simulate: false }));
+el('simulateQueueBtn').addEventListener('click', () => publishQueue({ simulate: true }));
+el('stopQueueBtn').addEventListener('click', () => {
+  state.stopQueueRequested = true;
+  el('stopQueueBtn').disabled = true;
+  toast('Stopping queue after current video finishes…', 'info');
+});
+
 el('channelBtn').addEventListener('click', openSettingsModal);
 el('settingsBtn').addEventListener('click', openSettingsModal);
 el('closeSettingsBtn').addEventListener('click', closeSettingsModal);
@@ -874,7 +1440,7 @@ el('disconnectBtn').addEventListener('click', async () => {
 // Handle OAuth redirect feedback
 const params = new URLSearchParams(window.location.search);
 if (params.get('connected') === 'true') {
-  toast('YouTube channel connected! You can now publish in one click.', 'success');
+  toast('YouTube channel connected! You can now publish singles or full queues.', 'success');
   window.history.replaceState({}, '', '/');
 } else if (params.get('auth_error')) {
   toast(`Google sign-in failed: ${params.get('auth_error')}`, 'error');
