@@ -12,13 +12,13 @@ const {
   deleteHistoryItem
 } = require('./lib/store');
 const {
-  SESSION_COOKIE,
   KEYS_COOKIE,
   encryptJson,
   decryptJson,
   parseCookies,
   setCookie,
-  clearCookie,
+  readChannelsFromCookies,
+  writeChannelsToCookies,
   isSecureRequest,
   getRequestOrigin
 } = require('./lib/session');
@@ -75,15 +75,15 @@ app.set('trust proxy', 1);
 app.use(express.json({ limit: '4mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
-// ---------- Runtime Config & Session Helpers ----------
+// ---------- Runtime Config & Multi-Channel Helpers ----------
 
 function getRequestConfig(req) {
   const cookies = parseCookies(req);
   const cookieKeys = decryptJson(cookies[KEYS_COOKIE]) || {};
-  const session = decryptJson(cookies[SESSION_COOKIE]) || {};
   const origin = getRequestOrigin(req);
 
   if (IS_VERCEL) {
+    const channels = readChannelsFromCookies(req);
     const redirectUri =
       cookieKeys.googleRedirectUri ||
       process.env.GOOGLE_REDIRECT_URI ||
@@ -94,8 +94,9 @@ function getRequestConfig(req) {
       googleClientId: cookieKeys.googleClientId || process.env.GOOGLE_CLIENT_ID || '',
       googleClientSecret: cookieKeys.googleClientSecret || process.env.GOOGLE_CLIENT_SECRET || '',
       googleRedirectUri: redirectUri,
-      tokens: session.tokens || null,
-      channel: session.channel || null
+      channels,
+      tokens: channels[0]?.tokens || null,
+      channel: channels[0] ? publicChannel(channels[0]) : null
     };
   }
 
@@ -104,46 +105,56 @@ function getRequestConfig(req) {
     geminiApiKey: local.geminiApiKey || cookieKeys.geminiApiKey || '',
     googleClientId: local.googleClientId || cookieKeys.googleClientId || '',
     googleClientSecret: local.googleClientSecret || cookieKeys.googleClientSecret || '',
-    googleRedirectUri:
-      local.googleRedirectUri ||
-      `${origin}/api/auth/google/callback`,
-    tokens: local.tokens || session.tokens || null,
-    channel: local.channel || session.channel || null
+    googleRedirectUri: local.googleRedirectUri || `${origin}/api/auth/google/callback`,
+    channels: local.channels || [],
+    tokens: local.tokens || null,
+    channel: local.channel || null
   };
 }
 
-function persistSession(req, res, { tokens, channel }) {
-  const minimalTokens = tokens
-    ? {
-        access_token: tokens.access_token,
-        refresh_token: tokens.refresh_token,
-        expiry_date: tokens.expiry_date,
-        token_type: tokens.token_type || 'Bearer',
-        scope: tokens.scope
-      }
-    : null;
+function publicChannel(ch) {
+  return {
+    id: ch.id,
+    title: ch.title || 'YouTube Channel',
+    handle: ch.handle || '',
+    avatar: ch.avatar || '',
+    subscriberCount: ch.subscriberCount || '0',
+    connectedAt: ch.connectedAt || ''
+  };
+}
 
-  const minimalChannel = channel
-    ? {
-        id: channel.id,
-        title: channel.title,
-        handle: channel.handle || '',
-        avatar: channel.avatar || '',
-        subscriberCount: channel.subscriberCount || '0'
-      }
-    : null;
-
+function persistChannels(req, res, channels) {
+  const list = Array.isArray(channels) ? channels : [];
   if (IS_VERCEL) {
-    if (!minimalTokens) {
-      clearCookie(res, SESSION_COOKIE, { secure: isSecureRequest(req) });
-    } else {
-      const encoded = encryptJson({ tokens: minimalTokens, channel: minimalChannel });
-      setCookie(res, SESSION_COOKIE, encoded, { secure: isSecureRequest(req) });
-    }
+    writeChannelsToCookies(req, res, list);
     return;
   }
+  const first = list[0] || null;
+  saveConfigPatch({
+    channels: list,
+    tokens: first ? first.tokens : null,
+    channel: first ? publicChannel(first) : null
+  });
+}
 
-  saveConfigPatch({ tokens: minimalTokens, channel: minimalChannel });
+function upsertChannel(existingList, newEntry) {
+  const list = Array.isArray(existingList) ? [...existingList] : [];
+  const idx = list.findIndex((c) => c.id === newEntry.id);
+  if (idx >= 0) {
+    const prev = list[idx];
+    list[idx] = {
+      ...prev,
+      ...newEntry,
+      tokens: {
+        ...prev.tokens,
+        ...newEntry.tokens,
+        refresh_token: newEntry.tokens?.refresh_token || prev.tokens?.refresh_token
+      }
+    };
+  } else {
+    list.push(newEntry);
+  }
+  return list;
 }
 
 function createOAuthClient(config) {
@@ -224,6 +235,7 @@ function prepareMetadata({ title, description, hashtags, tags }) {
 }
 
 function statusPayload(cfg) {
+  const channels = (cfg.channels || []).map(publicChannel);
   return {
     serverless: IS_VERCEL,
     storageMode: IS_VERCEL ? 'browser' : 'server',
@@ -233,8 +245,9 @@ function statusPayload(cfg) {
     oauthConfigured: Boolean(cfg.googleClientId && cfg.googleClientSecret),
     googleClientIdHint: maskSecret(cfg.googleClientId),
     googleRedirectUri: cfg.googleRedirectUri,
-    youtubeConnected: Boolean(cfg.tokens && (cfg.tokens.refresh_token || cfg.tokens.access_token)),
-    channel: cfg.channel || null,
+    youtubeConnected: channels.length > 0,
+    channel: channels[0] || null,
+    channels,
     niches: Object.entries(NICHE_DATA).map(([key, v]) => ({
       id: key,
       label: v.label,
@@ -267,8 +280,10 @@ app.post('/api/settings', (req, res) => {
     const updatedKeys = { ...existingKeys, ...patch };
     setCookie(res, KEYS_COOKIE, encryptJson(updatedKeys), { secure: isSecureRequest(req) });
 
+    let channels = readChannelsFromCookies(req);
     if (patch.googleClientId === '' || patch.googleClientSecret === '') {
-      clearCookie(res, SESSION_COOKIE, { secure: isSecureRequest(req) });
+      channels = [];
+      writeChannelsToCookies(req, res, []);
     }
 
     const origin = getRequestOrigin(req);
@@ -277,13 +292,13 @@ app.post('/api/settings', (req, res) => {
       googleClientId: updatedKeys.googleClientId || process.env.GOOGLE_CLIENT_ID || '',
       googleClientSecret: updatedKeys.googleClientSecret || process.env.GOOGLE_CLIENT_SECRET || '',
       googleRedirectUri: updatedKeys.googleRedirectUri || process.env.GOOGLE_REDIRECT_URI || `${origin}/api/auth/google/callback`,
-      tokens: (decryptJson(cookies[SESSION_COOKIE]) || {}).tokens || null,
-      channel: (decryptJson(cookies[SESSION_COOKIE]) || {}).channel || null
+      channels
     };
     return res.json({ ok: true, ...statusPayload(mergedCfg) });
   }
 
   if (patch.googleClientId === '' || patch.googleClientSecret === '') {
+    patch.channels = [];
     patch.tokens = null;
     patch.channel = null;
   }
@@ -302,7 +317,7 @@ app.get('/api/auth/google', (req, res) => {
   const oauth2Client = createOAuthClient(cfg);
   const authUrl = oauth2Client.generateAuthUrl({
     access_type: 'offline',
-    prompt: 'consent',
+    prompt: 'select_account consent',
     scope: [
       'https://www.googleapis.com/auth/youtube.upload',
       'https://www.googleapis.com/auth/youtube.readonly'
@@ -326,7 +341,14 @@ app.get('/api/auth/google/callback', async (req, res) => {
     const { tokens } = await oauth2Client.getToken(String(code));
     oauth2Client.setCredentials(tokens);
 
-    let channel = null;
+    let channelInfo = {
+      id: `ch_${Date.now()}`,
+      title: 'YouTube Channel',
+      handle: '',
+      avatar: '',
+      subscriberCount: '0'
+    };
+
     try {
       const youtube = google.youtube({ version: 'v3', auth: oauth2Client });
       const chResp = await youtube.channels.list({
@@ -335,7 +357,7 @@ app.get('/api/auth/google/callback', async (req, res) => {
       });
       const item = chResp.data.items?.[0];
       if (item) {
-        channel = {
+        channelInfo = {
           id: item.id,
           title: item.snippet?.title || 'YouTube Channel',
           handle: item.snippet?.customUrl || '',
@@ -347,8 +369,13 @@ app.get('/api/auth/google/callback', async (req, res) => {
       console.warn('Could not fetch channel metadata:', chErr.message);
     }
 
-    persistSession(req, res, { tokens, channel });
-    res.redirect('/?connected=true');
+    const updatedChannels = upsertChannel(cfg.channels, {
+      ...channelInfo,
+      tokens,
+      connectedAt: new Date().toISOString()
+    });
+    persistChannels(req, res, updatedChannels);
+    res.redirect(`/?connected=true&channel=${encodeURIComponent(channelInfo.title)}`);
   } catch (err) {
     console.error('OAuth callback error:', err);
     res.redirect(`/?auth_error=${encodeURIComponent(err.message || 'oauth_failed')}`);
@@ -356,8 +383,15 @@ app.get('/api/auth/google/callback', async (req, res) => {
 });
 
 app.post('/api/auth/disconnect', (req, res) => {
-  persistSession(req, res, { tokens: null, channel: null });
-  res.json({ ok: true });
+  const channelId = req.body?.channelId;
+  const cfg = getRequestConfig(req);
+  if (channelId) {
+    const remaining = (cfg.channels || []).filter((c) => c.id !== channelId);
+    persistChannels(req, res, remaining);
+    return res.json({ ok: true, channels: remaining.map(publicChannel) });
+  }
+  persistChannels(req, res, []);
+  res.json({ ok: true, channels: [] });
 });
 
 app.post('/api/generate-metadata', async (req, res) => {
@@ -394,8 +428,7 @@ app.post('/api/generate-metadata', async (req, res) => {
 });
 
 /**
- * Initiates a YouTube Data API v3 Resumable Upload session so the browser
- * uploads the video directly to YouTube (bypassing Vercel's 4.5 MB limit!).
+ * Initiates a YouTube Data API v3 Resumable Upload session for a specific linked channel.
  */
 app.post('/api/publish/init', async (req, res) => {
   try {
@@ -409,6 +442,7 @@ app.post('/api/publish/init', async (req, res) => {
       ? String(body.contentType)
       : 'video/mp4';
     const fileSize = Number(body.fileSize || 0);
+    const requestedChannelId = body.channelId ? String(body.channelId) : '';
 
     const { finalTitle, finalDescription, cleanHashtags, finalTags } = prepareMetadata(body);
     if (!finalTitle) {
@@ -429,7 +463,8 @@ app.post('/api/publish/init', async (req, res) => {
         filename: body.filename || 'short.mp4',
         fileSize,
         simulated: true,
-        channelTitle: 'Test Mode (Not Uploaded)'
+        channelId: requestedChannelId || 'sim',
+        channelTitle: body.channelTitle || 'Test Mode (Not Uploaded)'
       };
       if (!IS_VERCEL) addHistoryItem(record);
       return res.json({
@@ -447,31 +482,47 @@ app.post('/api/publish/init', async (req, res) => {
         code: 'OAUTH_NOT_CONFIGURED'
       });
     }
-    if (!cfg.tokens || (!cfg.tokens.refresh_token && !cfg.tokens.access_token)) {
+
+    const channels = cfg.channels || [];
+    if (!channels.length) {
       return res.status(401).json({
         error: 'Your YouTube channel is not connected yet. Click "Connect YouTube" first.',
         code: 'NOT_CONNECTED'
       });
     }
 
+    const target = requestedChannelId
+      ? channels.find((c) => c.id === requestedChannelId)
+      : channels[0];
+
+    if (!target || !target.tokens || (!target.tokens.refresh_token && !target.tokens.access_token)) {
+      return res.status(401).json({
+        error: 'Selected YouTube channel is no longer connected. Please reconnect it in Settings.',
+        code: 'NOT_CONNECTED'
+      });
+    }
+
     const oauth2Client = createOAuthClient(cfg);
-    oauth2Client.setCredentials(cfg.tokens);
+    oauth2Client.setCredentials(target.tokens);
 
     const tokenRes = await oauth2Client.getAccessToken();
     const accessToken = tokenRes?.token || oauth2Client.credentials?.access_token;
     if (!accessToken) {
       return res.status(401).json({
-        error: 'Could not refresh YouTube access token. Please reconnect your channel.',
+        error: `Could not refresh access token for "${target.title}". Please reconnect it in Settings.`,
         code: 'NOT_CONNECTED'
       });
     }
 
-    // Persist refreshed token if changed
-    if (oauth2Client.credentials?.access_token && oauth2Client.credentials.access_token !== cfg.tokens.access_token) {
-      persistSession(req, res, {
-        tokens: { ...cfg.tokens, ...oauth2Client.credentials },
-        channel: cfg.channel
+    if (
+      oauth2Client.credentials?.access_token &&
+      oauth2Client.credentials.access_token !== target.tokens.access_token
+    ) {
+      const updatedList = upsertChannel(channels, {
+        ...target,
+        tokens: { ...target.tokens, ...oauth2Client.credentials }
       });
+      persistChannels(req, res, updatedList);
     }
 
     const origin = req.headers.origin || getRequestOrigin(req);
@@ -514,17 +565,19 @@ app.post('/api/publish/init', async (req, res) => {
         ytMessage = parsed?.error?.message || ytMessage;
         reason = parsed?.error?.errors?.[0]?.reason || '';
       } catch {
-        // keep raw text fallback
+        // keep fallback
       }
-      console.error(`YouTube upload init failed (${initResp.status}, ${reason || 'unknown'}):`, ytMessage);
+      console.error(`YouTube upload init failed [${target.title}] (${initResp.status}, ${reason || 'unknown'}):`, ytMessage);
 
-      let friendly = `YouTube upload failed: ${ytMessage}`;
+      let friendly = `[${target.title}] YouTube upload failed: ${ytMessage}`;
       if (reason === 'uploadLimitExceeded' || /exceeded the number of videos/i.test(ytMessage)) {
-        friendly = 'YouTube daily upload limit reached for this channel. Verify your channel phone number at youtube.com/verify (for higher limits) or wait up to 24 hours before uploading again.';
+        friendly = `[${target.title}] Daily upload limit reached. Verify phone at youtube.com/verify or wait up to 24 hours.`;
       }
       return res.status(initResp.status).json({
         error: friendly,
-        reason: reason || undefined
+        reason: reason || undefined,
+        channelId: target.id,
+        channelTitle: target.title
       });
     }
 
@@ -544,7 +597,8 @@ app.post('/api/publish/init', async (req, res) => {
         privacyStatus,
         filename: body.filename || 'short.mp4',
         fileSize,
-        channelTitle: cfg.channel?.title || 'YouTube Channel'
+        channelId: target.id,
+        channelTitle: target.title
       }
     });
   } catch (err) {
@@ -554,7 +608,7 @@ app.post('/api/publish/init', async (req, res) => {
 });
 
 /**
- * Legacy/local multipart upload endpoint (used for direct server-side uploads when running locally).
+ * Legacy/local multipart upload endpoint.
  */
 app.post('/api/publish', upload.single('video'), async (req, res) => {
   const tempPath = req.file?.path;
@@ -569,6 +623,7 @@ app.post('/api/publish', upload.single('video'), async (req, res) => {
     const categoryId = String(req.body.categoryId || '24');
     const madeForKids = req.body.madeForKids === 'true';
     const simulate = req.body.simulate === 'true';
+    const requestedChannelId = req.body.channelId ? String(req.body.channelId) : '';
 
     const { finalTitle, finalDescription, cleanHashtags, finalTags } = prepareMetadata(req.body);
     if (!finalTitle) {
@@ -607,7 +662,13 @@ app.post('/api/publish', upload.single('video'), async (req, res) => {
         code: 'OAUTH_NOT_CONFIGURED'
       });
     }
-    if (!cfg.tokens || (!cfg.tokens.refresh_token && !cfg.tokens.access_token)) {
+
+    const channels = cfg.channels || [];
+    const target = requestedChannelId
+      ? channels.find((c) => c.id === requestedChannelId)
+      : channels[0];
+
+    if (!target || !target.tokens) {
       return res.status(401).json({
         error: 'Your YouTube channel is not connected yet. Click "Connect YouTube" first.',
         code: 'NOT_CONNECTED'
@@ -615,14 +676,7 @@ app.post('/api/publish', upload.single('video'), async (req, res) => {
     }
 
     const oauth2Client = createOAuthClient(cfg);
-    oauth2Client.setCredentials(cfg.tokens);
-
-    oauth2Client.on('tokens', (newTokens) => {
-      if (!IS_VERCEL) {
-        const latest = getConfig();
-        saveConfigPatch({ tokens: { ...latest.tokens, ...newTokens } });
-      }
-    });
+    oauth2Client.setCredentials(target.tokens);
 
     const youtube = google.youtube({ version: 'v3', auth: oauth2Client });
     const response = await youtube.videos.insert({
@@ -659,7 +713,8 @@ app.post('/api/publish', upload.single('video'), async (req, res) => {
       filename: req.file.originalname,
       fileSize: req.file.size,
       simulated: false,
-      channelTitle: cfg.channel?.title || 'YouTube Channel'
+      channelId: target.id,
+      channelTitle: target.title
     };
     if (!IS_VERCEL) addHistoryItem(record);
 
@@ -667,7 +722,7 @@ app.post('/api/publish', upload.single('video'), async (req, res) => {
       ok: true,
       simulated: false,
       video: record,
-      message: 'Short published directly to your YouTube channel!'
+      message: `Short published directly to ${target.title}!`
     });
   } catch (err) {
     console.error('Publish error:', err);

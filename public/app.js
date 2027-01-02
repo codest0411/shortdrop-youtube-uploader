@@ -11,9 +11,11 @@ const state = {
     oauthConfigured: false,
     youtubeConnected: false,
     channel: null,
+    channels: [],
     googleRedirectUri: 'http://localhost:3000/api/auth/google/callback',
     niches: []
   },
+  selectedChannelIds: new Set(),
   isGenerating: false,
   isBatchGenerating: false,
   isPublishing: false,
@@ -292,10 +294,104 @@ function getPendingItems() {
   return state.queue.filter((item) => item.status !== 'published' && item.status !== 'simulated');
 }
 
+function getLinkedChannels() {
+  return Array.isArray(state.status.channels) ? state.status.channels : [];
+}
+
+function getSelectedChannels() {
+  const linked = getLinkedChannels();
+  return linked.filter((ch) => state.selectedChannelIds.has(ch.id));
+}
+
+function renderTargetChannels() {
+  const linked = getLinkedChannels();
+  const card = el('targetChannelsCard');
+  const list = el('targetChannelsList');
+
+  if (!linked.length) {
+    card.classList.add('hidden');
+    return;
+  }
+
+  card.classList.remove('hidden');
+  list.innerHTML = '';
+
+  linked.forEach((ch) => {
+    const selected = state.selectedChannelIds.has(ch.id);
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = `channel-chip${selected ? ' selected' : ''}`;
+    const avatarHtml = ch.avatar
+      ? `<img src="${escapeHtml(ch.avatar)}" alt="" />`
+      : escapeHtml((ch.title || 'Y').charAt(0).toUpperCase());
+    chip.innerHTML = `
+      <span class="channel-chip-avatar">${avatarHtml}</span>
+      <span>${escapeHtml(ch.title)}</span>
+      <span class="channel-chip-check">${selected ? '✓' : '+'}</span>
+    `;
+    chip.addEventListener('click', () => {
+      if (state.selectedChannelIds.has(ch.id)) {
+        state.selectedChannelIds.delete(ch.id);
+      } else {
+        state.selectedChannelIds.add(ch.id);
+      }
+      renderTargetChannels();
+      renderQueue();
+    });
+    list.appendChild(chip);
+  });
+}
+
+function renderLinkedChannelsInSettings() {
+  const linked = getLinkedChannels();
+  const list = el('linkedChannelsList');
+  if (!linked.length) {
+    list.classList.add('hidden');
+    list.innerHTML = '';
+    return;
+  }
+
+  list.classList.remove('hidden');
+  list.innerHTML = linked.map((ch) => {
+    const avatarSrc = ch.avatar ? escapeHtml(ch.avatar) : '';
+    const avatarEl = avatarSrc
+      ? `<img src="${avatarSrc}" alt="" />`
+      : `<div class="channel-chip-avatar" style="width:40px;height:40px;font-size:15px;">${escapeHtml((ch.title || 'Y').charAt(0).toUpperCase())}</div>`;
+    return `
+      <div class="connected-card">
+        <div class="connected-info">
+          ${avatarEl}
+          <div>
+            <strong>${escapeHtml(ch.title)}</strong>
+            <span>${escapeHtml(ch.handle ? `${ch.handle} • ` : '')}${escapeHtml(formatSubs(ch.subscriberCount))}</span>
+          </div>
+        </div>
+        <button type="button" class="btn btn-ghost danger btn-sm" data-disconnect-id="${escapeHtml(ch.id)}">Disconnect</button>
+      </div>
+    `;
+  }).join('');
+
+  list.querySelectorAll('[data-disconnect-id]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.getAttribute('data-disconnect-id');
+      await fetch('/api/auth/disconnect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channelId: id })
+      });
+      state.selectedChannelIds.delete(id);
+      await loadStatus();
+      toast('Disconnected channel.', 'info');
+    });
+  });
+}
+
 function renderQueue() {
   const hasVideos = state.queue.length > 0;
   const hasMultiple = state.queue.length > 1;
   const pendingCount = getPendingItems().length;
+  const selectedChannels = getSelectedChannels();
+  const chCount = selectedChannels.length;
 
   el('dropzone').classList.toggle('hidden', hasVideos);
   el('previewWrapper').classList.toggle('hidden', !hasVideos);
@@ -307,7 +403,6 @@ function renderQueue() {
   const publishedCount = state.queue.filter((i) => i.status === 'published' || i.status === 'simulated').length;
   el('queueSummary').textContent = `${state.queue.length} video${state.queue.length === 1 ? '' : 's'} • ${publishedCount} done`;
 
-  // Update batch buttons
   const genAllBtn = el('generateAllBtn');
   genAllBtn.disabled = state.isBatchGenerating || state.isQueuePublishing || pendingCount === 0;
   if (!state.isBatchGenerating) {
@@ -324,10 +419,20 @@ function renderQueue() {
   simQueueBtn.classList.toggle('hidden', state.status.youtubeConnected || !hasMultiple);
 
   if (state.status.youtubeConnected) {
-    el('publishQueueBtnText').textContent = `Publish Queue (${pendingCount})`;
-    el('publishBtnText').textContent = hasMultiple
-      ? `Publish Selected Short`
-      : `Publish Short to ${state.status.channel?.title || 'YouTube'}`;
+    if (chCount > 1) {
+      el('publishQueueBtnText').textContent = `Publish Queue (${pendingCount} × ${chCount} ch)`;
+      el('publishBtnText').textContent = hasMultiple
+        ? `Publish Selected to All ${chCount} Channels`
+        : `Publish to All ${chCount} Channels`;
+    } else if (chCount === 1) {
+      el('publishQueueBtnText').textContent = `Publish Queue (${pendingCount})`;
+      el('publishBtnText').textContent = hasMultiple
+        ? `Publish Selected to ${selectedChannels[0].title}`
+        : `Publish Short to ${selectedChannels[0].title}`;
+    } else {
+      el('publishQueueBtnText').textContent = `Select a Channel`;
+      el('publishBtnText').textContent = 'Select at Least 1 Channel';
+    }
   } else {
     el('publishQueueBtnText').textContent = `Connect & Publish Queue (${pendingCount})`;
     el('publishBtnText').textContent = hasMultiple ? 'Connect & Publish Selected' : 'Connect YouTube & Publish';
@@ -777,16 +882,63 @@ function showPublishError(message) {
   `;
 }
 
-// ---------- Single & Queue Publishing ----------
+function renderMultiChannelResults(results) {
+  const card = el('resultCard');
+  const anyOk = results.some((r) => r.ok);
+  const allOk = results.every((r) => r.ok);
+  card.classList.remove('hidden', 'simulated', 'error');
+  if (!anyOk) card.classList.add('error');
+  else if (results.every((r) => r.simulated)) card.classList.add('simulated');
 
-function publishSingleItem(item, { simulate = false, labelPrefix = '' } = {}) {
+  const rows = results.map((r) => {
+    if (r.ok && r.simulated) {
+      return `
+        <div class="multi-result-row">
+          <div>
+            <strong>${escapeHtml(r.channelTitle || 'Test Mode')}</strong>
+            <span>Simulated locally</span>
+          </div>
+          <span class="status-badge sim">Simulated</span>
+        </div>
+      `;
+    }
+    if (r.ok) {
+      return `
+        <div class="multi-result-row">
+          <div>
+            <strong>${escapeHtml(r.video.channelTitle)}</strong>
+            <span>${escapeHtml(r.video.privacyStatus)}</span>
+          </div>
+          <a class="result-link" href="${escapeHtml(r.video.url)}" target="_blank" rel="noreferrer">Open Short ↗</a>
+        </div>
+      `;
+    }
+    return `
+      <div class="multi-result-row">
+        <div>
+          <strong>${escapeHtml(r.channelTitle || 'Channel')}</strong>
+          <span style="color:#ff99a8;">${escapeHtml(r.error || 'Failed')}</span>
+        </div>
+        <span class="queue-status failed">Failed</span>
+      </div>
+    `;
+  }).join('');
+
+  card.innerHTML = `<div class="multi-result-list">${allOk ? '<strong>Published to all selected channels!</strong>' : '<strong>Channel Upload Summary</strong>'}${rows}</div>`;
+}
+
+// ---------- Single & Multi-Channel Queue Publishing ----------
+
+function publishSingleItem(item, { simulate = false, labelPrefix = '', channel = null } = {}) {
   return new Promise(async (resolve) => {
+    const channelId = channel?.id || '';
+    const channelTitle = channel?.title || (simulate ? 'Test Mode (Not Uploaded)' : 'YouTube Channel');
     const title = (item.title || '').trim();
     if (!title) {
       item.status = 'failed';
       item.error = 'Missing title. Click Auto-Generate first.';
       renderQueue();
-      return resolve({ ok: false, error: item.error });
+      return resolve({ ok: false, error: item.error, channelId, channelTitle });
     }
 
     item.status = 'uploading';
@@ -799,7 +951,7 @@ function publishSingleItem(item, { simulate = false, labelPrefix = '' } = {}) {
     el('progressPct').textContent = '5%';
     el('progressLabel').textContent = simulate
       ? `${labelPrefix}Running test publish…`
-      : `${labelPrefix}Preparing YouTube upload…`;
+      : `${labelPrefix}Preparing upload for ${channelTitle}…`;
 
     try {
       const initResp = await fetch('/api/publish/init', {
@@ -816,6 +968,8 @@ function publishSingleItem(item, { simulate = false, labelPrefix = '' } = {}) {
           contentType: item.file.type || 'video/mp4',
           fileSize: item.file.size,
           filename: item.file.name,
+          channelId,
+          channelTitle,
           simulate
         })
       });
@@ -823,16 +977,13 @@ function publishSingleItem(item, { simulate = false, labelPrefix = '' } = {}) {
       const initData = await initResp.json().catch(() => ({}));
       if (!initResp.ok || !initData.ok) {
         const errMsg = initData.error || 'Could not start YouTube upload.';
-        item.status = 'failed';
-        item.progress = 0;
-        item.error = errMsg;
-        renderQueue();
-        if (item.id === state.activeId) showPublishError(errMsg);
         return resolve({
           ok: false,
           error: errMsg,
           code: initData.code,
-          reason: initData.reason
+          reason: initData.reason,
+          channelId,
+          channelTitle
         });
       }
 
@@ -840,19 +991,14 @@ function publishSingleItem(item, { simulate = false, labelPrefix = '' } = {}) {
         if (state.status.storageMode === 'browser') {
           saveBrowserHistory([initData.video, ...readBrowserHistory()]);
         }
-        item.status = 'simulated';
-        item.progress = 100;
-        item.videoRecord = initData.video;
         el('progressBar').style.width = '100%';
         el('progressPct').textContent = '100%';
         el('progressLabel').textContent = `${labelPrefix}Test publish complete!`;
-        if (item.id === state.activeId) renderPublishResult(initData);
-        renderQueue();
         loadHistory();
-        return resolve({ ok: true, simulated: true, video: initData.video });
+        return resolve({ ok: true, simulated: true, video: initData.video, channelId, channelTitle });
       }
 
-      el('progressLabel').textContent = `${labelPrefix}Uploading directly to YouTube…`;
+      el('progressLabel').textContent = `${labelPrefix}Uploading to ${channelTitle}…`;
       const xhr = new XMLHttpRequest();
       xhr.open('PUT', initData.uploadUrl);
       xhr.setRequestHeader('Content-Type', item.file.type || 'video/mp4');
@@ -888,7 +1034,8 @@ function publishSingleItem(item, { simulate = false, labelPrefix = '' } = {}) {
             filename: initData.metadata.filename,
             fileSize: initData.metadata.fileSize,
             simulated: false,
-            channelTitle: initData.metadata.channelTitle
+            channelId: initData.metadata.channelId || channelId,
+            channelTitle: initData.metadata.channelTitle || channelTitle
           };
 
           if (state.status.storageMode === 'browser') {
@@ -901,48 +1048,24 @@ function publishSingleItem(item, { simulate = false, labelPrefix = '' } = {}) {
             }).catch(() => {});
           }
 
-          item.status = 'published';
-          item.progress = 100;
-          item.videoRecord = videoRecord;
           el('progressBar').style.width = '100%';
           el('progressPct').textContent = '100%';
-          el('progressLabel').textContent = `${labelPrefix}Published to YouTube!`;
-          if (item.id === state.activeId) {
-            renderPublishResult({ simulated: false, video: videoRecord });
-          }
-          renderQueue();
+          el('progressLabel').textContent = `${labelPrefix}Published to ${videoRecord.channelTitle}!`;
           loadHistory();
-          resolve({ ok: true, simulated: false, video: videoRecord });
+          resolve({ ok: true, simulated: false, video: videoRecord, channelId, channelTitle: videoRecord.channelTitle });
         } else {
-          const msg = ytData?.error?.message || `YouTube upload failed (${xhr.status}).`;
-          item.status = 'failed';
-          item.progress = 0;
-          item.error = msg;
-          renderQueue();
-          if (item.id === state.activeId) showPublishError(msg);
-          resolve({ ok: false, error: msg });
+          const msg = `[${channelTitle}] ${ytData?.error?.message || `YouTube upload failed (${xhr.status}).`}`;
+          resolve({ ok: false, error: msg, channelId, channelTitle });
         }
       };
 
       xhr.onerror = () => {
-        const msg = 'Network/CORS error uploading to YouTube.';
-        item.status = 'failed';
-        item.progress = 0;
-        item.error = msg;
-        renderQueue();
-        if (item.id === state.activeId) showPublishError(msg);
-        resolve({ ok: false, error: msg });
+        resolve({ ok: false, error: `[${channelTitle}] Network/CORS error uploading to YouTube.`, channelId, channelTitle });
       };
 
       xhr.send(item.file);
     } catch (err) {
-      const msg = err.message || 'Network error while preparing upload.';
-      item.status = 'failed';
-      item.progress = 0;
-      item.error = msg;
-      renderQueue();
-      if (item.id === state.activeId) showPublishError(msg);
-      resolve({ ok: false, error: msg });
+      resolve({ ok: false, error: `[${channelTitle}] ${err.message || 'Network error.'}`, channelId, channelTitle });
     }
   });
 }
@@ -958,9 +1081,16 @@ async function publishSelected({ simulate = false } = {}) {
     return toast('Add a title or click Auto-Generate first.', 'error');
   }
 
-  if (!simulate && !state.status.youtubeConnected) {
-    openSettingsModal();
-    return toast('Connect your YouTube channel first to publish live.', 'info');
+  let targets = [null];
+  if (!simulate) {
+    if (!state.status.youtubeConnected) {
+      openSettingsModal();
+      return toast('Connect your YouTube channel first to publish live.', 'info');
+    }
+    targets = getSelectedChannels();
+    if (!targets.length) {
+      return toast('Select at least 1 linked YouTube channel.', 'error');
+    }
   }
 
   state.isPublishing = true;
@@ -968,18 +1098,50 @@ async function publishSelected({ simulate = false } = {}) {
   el('simulateBtn').disabled = true;
   el('resultCard').classList.add('hidden');
 
-  const res = await publishSingleItem(item, { simulate });
+  const results = [];
+  for (let c = 0; c < targets.length; c++) {
+    const ch = targets[c];
+    const prefix = targets.length > 1 ? `[Ch ${c + 1}/${targets.length}] ` : '';
+    const res = await publishSingleItem(item, { simulate, labelPrefix: prefix, channel: ch });
+    results.push(res);
+  }
+
+  const okResults = results.filter((r) => r.ok);
+  const failResults = results.filter((r) => !r.ok);
+
+  if (okResults.length) {
+    const lastOk = okResults[okResults.length - 1];
+    item.status = lastOk.simulated ? 'simulated' : 'published';
+    item.progress = 100;
+    item.videoRecord = lastOk.video;
+    item.error = failResults.length ? failResults.map((f) => f.error).join(' | ') : '';
+  } else {
+    item.status = 'failed';
+    item.progress = 0;
+    item.error = failResults[0]?.error || 'Publish failed.';
+    el('progressWrap').classList.add('hidden');
+  }
 
   state.isPublishing = false;
   el('publishBtn').disabled = false;
   el('simulateBtn').disabled = false;
+  renderQueue();
 
-  if (res.ok) {
-    toast(res.simulated ? 'Test publish saved locally!' : 'Short published directly to your YouTube channel!', 'success');
+  if (results.length > 1) {
+    renderMultiChannelResults(results);
+    toast(
+      failResults.length
+        ? `Published to ${okResults.length}/${results.length} channels (${failResults.length} failed).`
+        : `Published Short to all ${okResults.length} linked channels!`,
+      failResults.length ? 'error' : 'success'
+    );
+  } else if (okResults.length) {
+    renderPublishResult(okResults[0]);
+    toast(okResults[0].simulated ? 'Test publish saved locally!' : `Published to ${okResults[0].channelTitle}!`, 'success');
   } else {
-    el('progressWrap').classList.add('hidden');
-    toast(res.error || 'Publish failed.', 'error');
-    if (res.code === 'OAUTH_NOT_CONFIGURED' || res.code === 'NOT_CONNECTED') {
+    showPublishError(failResults[0]?.error || 'Publish failed.');
+    toast(failResults[0]?.error || 'Publish failed.', 'error');
+    if (failResults[0]?.code === 'OAUTH_NOT_CONFIGURED' || failResults[0]?.code === 'NOT_CONNECTED') {
       openSettingsModal();
     }
   }
@@ -994,12 +1156,18 @@ async function publishQueue({ simulate = false } = {}) {
     return toast('All queued Shorts have already been published!', 'info');
   }
 
-  if (!simulate && !state.status.youtubeConnected) {
-    openSettingsModal();
-    return toast('Connect your YouTube channel first to publish the queue.', 'info');
+  let targets = [null];
+  if (!simulate) {
+    if (!state.status.youtubeConnected) {
+      openSettingsModal();
+      return toast('Connect your YouTube channel first to publish the queue.', 'info');
+    }
+    targets = getSelectedChannels();
+    if (!targets.length) {
+      return toast('Select at least 1 linked YouTube channel.', 'error');
+    }
   }
 
-  // Mark pending items as queued
   pending.forEach((item) => {
     item.status = 'queued';
     item.error = '';
@@ -1012,10 +1180,11 @@ async function publishQueue({ simulate = false } = {}) {
   renderQueue();
 
   const delaySec = Number(el('queueDelaySelect').value || 0);
-  let successCount = 0;
-  let failCount = 0;
-  let limitHit = false;
+  const limitedChannelIds = new Set();
+  let successUploads = 0;
+  let failUploads = 0;
 
+  outer:
   for (let i = 0; i < pending.length; i++) {
     if (state.stopQueueRequested) {
       pending.slice(i).forEach((rest) => {
@@ -1026,44 +1195,84 @@ async function publishQueue({ simulate = false } = {}) {
     }
 
     const item = pending[i];
-    const prefix = `[${i + 1}/${pending.length}] `;
-
-    // Switch preview smoothly to the active uploading video
     state.activeId = item.id;
     loadItemIntoForm(item);
     renderQueue();
 
-    // Auto-generate metadata if this queued item has no title yet
     if (!(item.title || '').trim()) {
       el('progressWrap').classList.remove('hidden');
-      el('progressLabel').textContent = `${prefix}Auto-generating viral title…`;
+      el('progressLabel').textContent = `[${i + 1}/${pending.length}] Auto-generating viral title…`;
       try {
         await generateMetadataForItem(item, { silent: true });
       } catch {
-        // fallback handled by publishSingleItem missing title check
+        // handled below
       }
     }
 
-    const res = await publishSingleItem(item, { simulate, labelPrefix: prefix });
-    if (res.ok) {
-      successCount += 1;
-    } else {
-      failCount += 1;
-      if (res.reason === 'uploadLimitExceeded' || /daily upload limit/i.test(res.error || '')) {
-        limitHit = true;
-        pending.slice(i + 1).forEach((rest) => {
-          if (rest.status === 'queued') rest.status = rest.title ? 'ready' : 'draft';
+    const itemResults = [];
+    for (let c = 0; c < targets.length; c++) {
+      if (state.stopQueueRequested) break;
+      const ch = targets[c];
+      if (ch && limitedChannelIds.has(ch.id)) {
+        itemResults.push({
+          ok: false,
+          channelId: ch.id,
+          channelTitle: ch.title,
+          error: `[${ch.title}] Skipped (daily upload limit reached earlier).`
         });
-        toast('Paused queue: YouTube daily upload limit reached for this channel.', 'error');
-        break;
+        continue;
+      }
+
+      const prefix = targets.length > 1
+        ? `[Video ${i + 1}/${pending.length} • Ch ${c + 1}/${targets.length}] `
+        : `[${i + 1}/${pending.length}] `;
+
+      const res = await publishSingleItem(item, { simulate, labelPrefix: prefix, channel: ch });
+      itemResults.push(res);
+
+      if (res.ok) {
+        successUploads += 1;
+      } else {
+        failUploads += 1;
+        if (ch && (res.reason === 'uploadLimitExceeded' || /daily upload limit/i.test(res.error || ''))) {
+          limitedChannelIds.add(ch.id);
+          toast(`Paused uploads to "${ch.title}" (daily upload limit hit). Continuing other channels.`, 'error');
+        }
       }
     }
 
-    // Gap between uploads to avoid bursting API limits
+    const okForItem = itemResults.filter((r) => r.ok);
+    const failForItem = itemResults.filter((r) => !r.ok);
+    if (okForItem.length) {
+      const lastOk = okForItem[okForItem.length - 1];
+      item.status = lastOk.simulated ? 'simulated' : 'published';
+      item.progress = 100;
+      item.videoRecord = lastOk.video;
+      item.error = failForItem.length ? failForItem.map((f) => f.error).join(' | ') : '';
+    } else {
+      item.status = 'failed';
+      item.progress = 0;
+      item.error = failForItem[0]?.error || 'Upload failed.';
+    }
+
+    if (targets.length > 1) renderMultiChannelResults(itemResults);
+    else if (okForItem.length) renderPublishResult(okForItem[0]);
+    else if (failForItem.length) showPublishError(failForItem[0].error);
+    renderQueue();
+
+    // Stop entire queue if EVERY selected channel hit its daily upload limit
+    if (!simulate && limitedChannelIds.size >= targets.length) {
+      pending.slice(i + 1).forEach((rest) => {
+        if (rest.status === 'queued') rest.status = rest.title ? 'ready' : 'draft';
+      });
+      toast('Queue stopped: all selected channels reached their daily upload limit.', 'error');
+      break outer;
+    }
+
     if (i < pending.length - 1 && delaySec > 0 && !state.stopQueueRequested) {
       for (let s = delaySec; s > 0; s--) {
         if (state.stopQueueRequested) break;
-        el('progressLabel').textContent = `Waiting ${s}s before next upload (${i + 2}/${pending.length})…`;
+        el('progressLabel').textContent = `Waiting ${s}s before next video (${i + 2}/${pending.length})…`;
         await sleep(1000);
       }
     }
@@ -1075,14 +1284,13 @@ async function publishQueue({ simulate = false } = {}) {
   el('simulateBtn').disabled = false;
   renderQueue();
 
-  if (!limitHit) {
-    const label = simulate ? 'simulated' : 'published';
-    if (failCount === 0) {
-      toast(`Queue complete! ${successCount} Short${successCount === 1 ? '' : 's'} ${label}.`, 'success');
-    } else {
-      toast(`Queue finished: ${successCount} ${label}, ${failCount} failed.`, 'error');
-    }
-  }
+  const label = simulate ? 'simulated' : 'published';
+  toast(
+    failUploads === 0
+      ? `Queue complete! ${successUploads} upload${successUploads === 1 ? '' : 's'} ${label}.`
+      : `Queue finished: ${successUploads} ${label}, ${failUploads} failed/skipped.`,
+    failUploads === 0 ? 'success' : 'error'
+  );
 }
 
 // ---------- Status & Settings ----------
@@ -1103,33 +1311,50 @@ async function loadStatus() {
       });
     }
 
+    const linked = getLinkedChannels();
+    // Auto-select all newly linked channels on first load or when new channels appear
+    linked.forEach((ch) => {
+      if (!state._seenChannelIds) state._seenChannelIds = new Set();
+      if (!state._seenChannelIds.has(ch.id)) {
+        state._seenChannelIds.add(ch.id);
+        state.selectedChannelIds.add(ch.id);
+      }
+    });
+    // Prune disconnected IDs
+    for (const id of [...state.selectedChannelIds]) {
+      if (!linked.some((ch) => ch.id === id)) {
+        state.selectedChannelIds.delete(id);
+      }
+    }
+
     const dot = el('statusDot');
     const label = el('channelLabel');
     const previewHandle = el('previewHandle');
     const previewAvatar = el('previewAvatar');
 
-    if (data.youtubeConnected && data.channel) {
+    if (linked.length > 0) {
+      const primary = linked[0];
       dot.classList.add('connected');
-      label.textContent = data.channel.title;
-      previewHandle.textContent = data.channel.handle || data.channel.title;
-      if (data.channel.avatar) {
-        previewAvatar.innerHTML = `<img src="${escapeHtml(data.channel.avatar)}" alt="" />`;
+      label.textContent = linked.length === 1 ? primary.title : `${linked.length} Channels`;
+      previewHandle.textContent = linked.length === 1
+        ? (primary.handle || primary.title)
+        : `${linked.length} YouTube channels`;
+      if (primary.avatar) {
+        previewAvatar.innerHTML = `<img src="${escapeHtml(primary.avatar)}" alt="" />`;
       } else {
-        previewAvatar.textContent = (data.channel.title || 'Y').charAt(0).toUpperCase();
+        previewAvatar.textContent = (primary.title || 'Y').charAt(0).toUpperCase();
       }
       el('simulateBtn').classList.add('hidden');
-      el('publishNote').textContent = 'Ready for one-click single or queued live uploads to your connected YouTube channel.';
-    } else if (data.youtubeConnected) {
-      dot.classList.add('connected');
-      label.textContent = 'YouTube Connected';
-      el('simulateBtn').classList.add('hidden');
+      el('publishNote').textContent = linked.length > 1
+        ? 'Select channels above to cross-post in one click across all linked YouTube accounts.'
+        : 'Ready for one-click uploads. Click "+ Link account" to connect more YouTube channels.';
     } else {
       dot.classList.remove('connected');
       label.textContent = 'Connect YouTube';
       previewHandle.textContent = '@yourchannel';
       previewAvatar.textContent = 'Y';
       el('simulateBtn').classList.remove('hidden');
-      el('publishNote').textContent = 'Connect your YouTube channel once in Settings for live publishing, or test the full queue locally.';
+      el('publishNote').textContent = 'Connect one or more YouTube channels in Settings for one-click cross-posting.';
     }
 
     const aiStatus = el('aiEngineStatus');
@@ -1145,24 +1370,22 @@ async function loadStatus() {
     el('enableGeminiLink')?.addEventListener('click', openSettingsModal);
 
     el('redirectUriText').textContent = data.googleRedirectUri || '';
-    if (data.youtubeConnected) {
-      el('ytStatusBadge').textContent = 'Connected';
+    if (linked.length > 0) {
+      el('ytStatusBadge').textContent = `${linked.length} Connected`;
       el('ytStatusBadge').classList.add('ok');
-      el('connectedCard').classList.remove('hidden');
-      el('oauthConfigArea').classList.add('hidden');
-      el('connectYtBtn').classList.add('hidden');
-      el('connectedTitle').textContent = data.channel?.title || 'YouTube Channel';
-      el('connectedSub').textContent = formatSubs(data.channel?.subscriberCount);
-      if (data.channel?.avatar) {
-        el('connectedAvatar').src = data.channel.avatar;
-      }
+      el('oauthConfigArea').classList.toggle('hidden', data.oauthConfigured);
+      el('connectYtBtn').classList.remove('hidden');
+      el('connectYtBtn').textContent = '+ Link Another YouTube Account';
     } else {
       el('ytStatusBadge').textContent = data.oauthConfigured ? 'Ready to Connect' : 'Not Configured';
       el('ytStatusBadge').classList.remove('ok');
-      el('connectedCard').classList.add('hidden');
       el('oauthConfigArea').classList.remove('hidden');
       el('connectYtBtn').classList.remove('hidden');
+      el('connectYtBtn').textContent = 'Connect YouTube Channel';
     }
+
+    renderLinkedChannelsInSettings();
+    renderTargetChannels();
 
     if (data.googleClientIdHint) {
       el('googleClientIdInput').placeholder = `Saved: ${data.googleClientIdHint}`;
@@ -1252,6 +1475,7 @@ async function loadHistory() {
             <h4>${escapeHtml(item.title)}</h4>
             <div class="history-meta">
               ${badge}
+              ${item.channelTitle ? `<span class="channel-badge-sm">${escapeHtml(item.channelTitle)}</span>` : ''}
               <span>${escapeHtml(item.privacyStatus || 'public')}</span>
               <span>${escapeHtml(date)}</span>
               <span>${escapeHtml(item.filename || '')}</span>
@@ -1423,6 +1647,21 @@ el('stopQueueBtn').addEventListener('click', () => {
   toast('Stopping queue after current video finishes…', 'info');
 });
 
+el('selectAllChannelsBtn').addEventListener('click', () => {
+  getLinkedChannels().forEach((ch) => state.selectedChannelIds.add(ch.id));
+  renderTargetChannels();
+  renderQueue();
+});
+el('selectNoneChannelsBtn').addEventListener('click', () => {
+  state.selectedChannelIds.clear();
+  renderTargetChannels();
+  renderQueue();
+});
+el('quickAddChannelBtn').addEventListener('click', () => {
+  if (!state.status.oauthConfigured) return openSettingsModal();
+  window.location.href = '/api/auth/google';
+});
+
 el('channelBtn').addEventListener('click', openSettingsModal);
 el('settingsBtn').addEventListener('click', openSettingsModal);
 el('closeSettingsBtn').addEventListener('click', closeSettingsModal);
@@ -1431,16 +1670,12 @@ el('settingsModal').addEventListener('click', (e) => {
 });
 el('saveSettingsBtn').addEventListener('click', () => saveSettings({ connectAfter: false }));
 el('connectYtBtn').addEventListener('click', () => saveSettings({ connectAfter: true }));
-el('disconnectBtn').addEventListener('click', async () => {
-  await fetch('/api/auth/disconnect', { method: 'POST' });
-  await loadStatus();
-  toast('Disconnected YouTube channel.', 'info');
-});
 
 // Handle OAuth redirect feedback
 const params = new URLSearchParams(window.location.search);
 if (params.get('connected') === 'true') {
-  toast('YouTube channel connected! You can now publish singles or full queues.', 'success');
+  const chName = params.get('channel');
+  toast(chName ? `Linked "${chName}"! You can link more accounts anytime.` : 'YouTube channel linked!', 'success');
   window.history.replaceState({}, '', '/');
 } else if (params.get('auth_error')) {
   toast(`Google sign-in failed: ${params.get('auth_error')}`, 'error');

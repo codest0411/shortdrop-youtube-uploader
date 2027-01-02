@@ -301,6 +301,19 @@
             </div>
           </div>
 
+          <!-- Target YouTube Channels Picker (shown when 1+ accounts are linked) -->
+          <div class="target-channels-card hidden" id="targetChannelsCard">
+            <div class="target-channels-head">
+              <span class="mini-label" style="margin:0;">Publish to Channels</span>
+              <div class="target-channels-tools">
+                <button type="button" class="text-btn" id="selectAllChannelsBtn">All</button>
+                <button type="button" class="text-btn" id="selectNoneChannelsBtn">None</button>
+                <button type="button" class="text-btn accent-link" id="quickAddChannelBtn">+ Link account</button>
+              </div>
+            </div>
+            <div class="target-channels-list" id="targetChannelsList"></div>
+          </div>
+
           <!-- Batch Queue Controls (shown when multiple videos are queued) -->
           <div class="queue-publish-bar hidden" id="queuePublishBar">
             <label class="delay-select">
@@ -375,27 +388,18 @@
         <!-- YouTube OAuth Section -->
         <section class="settings-section">
           <div class="section-title-row">
-            <h3>1. YouTube Channel Connection</h3>
+            <h3>1. Linked YouTube Channels</h3>
             <span class="status-badge" id="ytStatusBadge">Not Connected</span>
           </div>
 
-          <div class="connected-card hidden" id="connectedCard">
-            <div class="connected-info">
-              <img id="connectedAvatar" src="" alt="" />
-              <div>
-                <strong id="connectedTitle">Channel</strong>
-                <span id="connectedSub">0 subscribers</span>
-              </div>
-            </div>
-            <button type="button" class="btn btn-ghost danger" id="disconnectBtn">Disconnect</button>
-          </div>
+          <div class="linked-channels-list hidden" id="linkedChannelsList"></div>
 
           <div id="oauthConfigArea">
             <details class="setup-guide">
               <summary>How to get your free Google OAuth credentials (2 min setup)</summary>
               <ol>
                 <li>Go to <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank" rel="noreferrer">Google Cloud Console</a>, create a project, and enable <strong>YouTube Data API v3</strong>.</li>
-                <li>Configure the <strong>OAuth consent screen</strong> (External → add your Gmail as a Test User).</li>
+                <li>Configure the <strong>OAuth consent screen</strong> (External → add every Gmail account you want to link under <em>Test users</em>).</li>
                 <li>Go to <strong>Credentials → Create Credentials → OAuth client ID</strong> → choose <strong>Web application</strong>.</li>
                 <li>Add the exact Authorized Redirect URI below:</li>
               </ol>
@@ -416,6 +420,10 @@
               </label>
             </div>
           </div>
+
+          <p class="helper-text" id="multiChannelHint">
+            Tip: Click <strong>+ Link Another YouTube Account</strong> to connect multiple Google/YouTube accounts. When your OAuth app is in Testing mode, add each Gmail address under <em>Test users</em> in Google Cloud Console.
+          </p>
         </section>
 
         <!-- Gemini AI Section -->
