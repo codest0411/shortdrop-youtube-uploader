@@ -160,9 +160,29 @@ function maskSecret(val) {
   return `${val.slice(0, 4)}••••${val.slice(-4)}`;
 }
 
+function sanitizeYouTubeText(str) {
+  return String(str || '').replace(/[<>]/g, '').trim();
+}
+
+function sanitizeYouTubeTags(tags) {
+  const result = [];
+  let totalLen = 0;
+  for (const raw of tags) {
+    const t = sanitizeYouTubeText(String(raw || '').replace(/^#+/, '').replace(/,/g, ''));
+    if (!t || t.length > 60) continue;
+    const cost = t.length + (t.includes(' ') ? 2 : 0) + (result.length ? 1 : 0);
+    if (totalLen + cost > 480) break;
+    if (!result.some((x) => x.toLowerCase() === t.toLowerCase())) {
+      result.push(t);
+      totalLen += cost;
+    }
+  }
+  return result;
+}
+
 function prepareMetadata({ title, description, hashtags, tags }) {
-  const rawTitle = String(title || '').trim();
-  const rawDescription = String(description || '').trim();
+  const rawTitle = sanitizeYouTubeText(title);
+  const rawDescription = sanitizeYouTubeText(description);
 
   let parsedHashtags = Array.isArray(hashtags) ? hashtags : [];
   if (!Array.isArray(hashtags)) {
@@ -196,9 +216,9 @@ function prepareMetadata({ title, description, hashtags, tags }) {
       parsedTags = [];
     }
   }
-  const finalTags = parsedTags.length
-    ? parsedTags.slice(0, 15)
-    : cleanHashtags.map((h) => h.replace(/^#/, '')).slice(0, 15);
+  const finalTags = sanitizeYouTubeTags(
+    parsedTags.length ? parsedTags : cleanHashtags.map((h) => h.replace(/^#/, ''))
+  );
 
   return { finalTitle, finalDescription, cleanHashtags, finalTags };
 }
@@ -385,7 +405,9 @@ app.post('/api/publish/init', async (req, res) => {
       : 'public';
     const categoryId = String(body.categoryId || '24');
     const madeForKids = Boolean(body.madeForKids);
-    const contentType = String(body.contentType || 'video/mp4');
+    const contentType = String(body.contentType || 'video/mp4').startsWith('video/')
+      ? String(body.contentType)
+      : 'video/mp4';
     const fileSize = Number(body.fileSize || 0);
 
     const { finalTitle, finalDescription, cleanHashtags, finalTags } = prepareMetadata(body);
@@ -485,8 +507,24 @@ app.post('/api/publish/init', async (req, res) => {
 
     if (!initResp.ok) {
       const errText = await initResp.text().catch(() => '');
+      let reason = '';
+      let ytMessage = errText.slice(0, 260) || initResp.statusText;
+      try {
+        const parsed = JSON.parse(errText);
+        ytMessage = parsed?.error?.message || ytMessage;
+        reason = parsed?.error?.errors?.[0]?.reason || '';
+      } catch {
+        // keep raw text fallback
+      }
+      console.error(`YouTube upload init failed (${initResp.status}, ${reason || 'unknown'}):`, ytMessage);
+
+      let friendly = `YouTube upload failed: ${ytMessage}`;
+      if (reason === 'uploadLimitExceeded' || /exceeded the number of videos/i.test(ytMessage)) {
+        friendly = 'YouTube daily upload limit reached for this channel. Verify your channel phone number at youtube.com/verify (for higher limits) or wait up to 24 hours before uploading again.';
+      }
       return res.status(initResp.status).json({
-        error: `YouTube upload init failed: ${errText.slice(0, 260) || initResp.statusText}`
+        error: friendly,
+        reason: reason || undefined
       });
     }
 

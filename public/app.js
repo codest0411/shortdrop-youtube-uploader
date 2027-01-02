@@ -335,7 +335,7 @@ function saveBrowserHistory(items) {
 
 function renderPublishResult(data) {
   const card = el('resultCard');
-  card.classList.remove('hidden', 'simulated');
+  card.classList.remove('hidden', 'simulated', 'error');
   if (data.simulated) {
     card.classList.add('simulated');
     card.innerHTML = `
@@ -390,6 +390,18 @@ async function publishShort({ simulate = false } = {}) {
     el('simulateBtn').disabled = false;
   };
 
+  function showPublishError(message) {
+    const card = el('resultCard');
+    card.classList.remove('hidden', 'simulated');
+    card.classList.add('error');
+    card.innerHTML = `
+      <div>
+        <strong>Publish failed</strong>
+        <span>${escapeHtml(message)}</span>
+      </div>
+    `;
+  }
+
   try {
     const initResp = await fetch('/api/publish/init', {
       method: 'POST',
@@ -413,7 +425,9 @@ async function publishShort({ simulate = false } = {}) {
     if (!initResp.ok || !initData.ok) {
       el('progressWrap').classList.add('hidden');
       resetUi();
-      toast(initData.error || 'Could not start YouTube upload.', 'error');
+      const errMsg = initData.error || 'Could not start YouTube upload.';
+      showPublishError(errMsg);
+      toast(errMsg, 'error');
       if (initData.code === 'OAUTH_NOT_CONFIGURED' || initData.code === 'NOT_CONNECTED') {
         openSettingsModal();
       }

@@ -958,6 +958,11 @@ textarea {
   border-color: rgba(99, 102, 241, 0.35);
 }
 
+.result-card.error {
+  background: var(--accent-soft);
+  border-color: rgba(255, 46, 76, 0.4);
+}
+
 .result-card strong {
   display: block;
   font-size: 14px;
